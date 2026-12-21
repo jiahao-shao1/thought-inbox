@@ -11,6 +11,7 @@ CLI usage:
     python local/voiceprints.py list
     python local/voiceprints.py remove Alice
 """
+from __future__ import annotations
 import argparse
 import json
 import math
@@ -26,6 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import vjcrypt
 
 DEFAULT_THRESHOLD = float(os.environ.get("VJ_SPK_THRESHOLD", "0.40"))
+DEFAULT_CLUSTER_THRESHOLD = float(os.environ.get("VJ_CLUSTER_THRESHOLD", "0.55"))
 
 
 def load_env_if_present():
@@ -61,6 +63,177 @@ def cosine_sim(a: list[float], b: list[float]) -> float:
 def load_spk_model(device: str):
     from funasr import AutoModel
     return AutoModel(model="cam++", device=device, disable_update=True)
+
+
+def load_vad_model(device: str):
+    from funasr import AutoModel
+    return AutoModel(model="fsmn-vad", device=device, disable_update=True)
+
+
+def slice_wav_ms(wav_path: Path, start_ms: int, end_ms: int, out_wav: Path) -> float:
+    """Slice [start_ms, end_ms] from a 16kHz mono PCM wav into out_wav; returns duration in seconds."""
+    with wave.open(str(wav_path), "rb") as rf:
+        nch = rf.getnchannels()
+        sw = rf.getsampwidth()
+        sr = rf.getframerate()
+        nframes = rf.getnframes()
+        s_f = max(0, min(nframes, int(start_ms * sr / 1000)))
+        e_f = max(s_f, min(nframes, int(end_ms * sr / 1000)))
+        if e_f <= s_f:
+            return 0.0
+        rf.setpos(s_f)
+        frames = rf.readframes(e_f - s_f)
+    with wave.open(str(out_wav), "wb") as wf:
+        wf.setnchannels(nch)
+        wf.setsampwidth(sw)
+        wf.setframerate(sr)
+        wf.writeframes(frames)
+    return (e_f - s_f) / sr
+
+
+def _wav_duration_ms(wav_path: Path) -> int:
+    with wave.open(str(wav_path), "rb") as rf:
+        sr = rf.getframerate()
+        return int(round(rf.getnframes() * 1000.0 / sr)) if sr > 0 else 0
+
+
+def _segment_with_vad(wav_path: Path, vad_model, merge_gap_ms: int = 400,
+                      max_seg_ms: int = 12000) -> list[tuple[int, int]]:
+    """Run fsmn-vad and return clean (start_ms, end_ms) speech windows for speaker embedding."""
+    total_ms = _wav_duration_ms(wav_path)
+    if total_ms <= 0:
+        return []
+    raw_segs: list[tuple[int, int]] = []
+    try:
+        res = vad_model.generate(input=str(wav_path))
+        if res and isinstance(res[0], dict):
+            values = res[0].get("value")
+            if values is not None:
+                if not isinstance(values, (list, tuple)):
+                    raise ValueError(f"unexpected fsmn-vad value container: {type(values).__name__}")
+                for item in values:
+                    if not isinstance(item, (list, tuple)) or len(item) < 2:
+                        raise ValueError(f"malformed fsmn-vad segment entry: {item!r}")
+                    s_ms, e_ms = int(item[0]), int(item[1])
+                    if e_ms > s_ms:
+                        raw_segs.append((max(0, s_ms), min(total_ms, e_ms)))
+    except Exception as e:
+        print(f"[warn] fsmn-vad failed, falling back to fixed windows: {e}", file=sys.stderr)
+        raw_segs = [(0, total_ms)]
+
+    if not raw_segs:
+        raw_segs = [(0, total_ms)]
+
+    raw_segs.sort()
+    # Merge tiny silence gaps (< merge_gap_ms) only when combined span stays <= max_seg_ms
+    merged: list[tuple[int, int]] = []
+    for s_ms, e_ms in raw_segs:
+        if merged and s_ms - merged[-1][1] <= merge_gap_ms and (e_ms - merged[-1][0]) <= max_seg_ms:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e_ms))
+        else:
+            merged.append((s_ms, e_ms))
+
+    # Split overly long continuous spans (> max_seg_ms) so speaker changes inside long turns are caught
+    windows: list[tuple[int, int]] = []
+    for s_ms, e_ms in merged:
+        cur = s_ms
+        while cur < e_ms:
+            nxt = min(e_ms, cur + max_seg_ms)
+            # Avoid tiny trailing stub (< 1.5s) by extending previous window slightly
+            if 0 < (e_ms - nxt) < 1500:
+                nxt = e_ms
+            windows.append((cur, nxt))
+            cur = nxt
+    return windows
+
+
+def diarize_wav(
+    wav_path: Path,
+    vad_model,
+    spk_model,
+    voiceprints: dict[str, list[float]],
+    threshold: float = DEFAULT_THRESHOLD,
+    cluster_threshold: float = DEFAULT_CLUSTER_THRESHOLD,
+    max_turn_s: float = 45.0,
+) -> tuple[list[dict], list[str], dict[str, float]]:
+    """Diarize a 16kHz mono wav using fsmn-vad + cam++ embeddings and enrolled voiceprints.
+
+    Returns:
+      turns: list of {"start_ms": int, "end_ms": int, "speaker": str}
+      speakers: ordered list of unique speaker names appearing in turns
+      named_scores: {speaker_name: cosine_similarity_score}
+    """
+    windows = _segment_with_vad(wav_path, vad_model)
+    if not windows:
+        return [], [], {}
+
+    # Extract cam++ embedding per VAD window (inside 0700 tempdir)
+    seg_embs: list[tuple[int, int, list[float] | None]] = []
+    with tempfile.TemporaryDirectory() as td:
+        os.chmod(td, 0o700)
+        for idx, (s_ms, e_ms) in enumerate(windows):
+            emb = None
+            if (e_ms - s_ms) >= 500:
+                seg_wav = Path(td) / f"seg_{idx}.wav"
+                dur = slice_wav_ms(wav_path, s_ms, e_ms, seg_wav)
+                if dur >= 0.45:
+                    try:
+                        emb = extract_embedding(spk_model, seg_wav)
+                    except Exception:
+                        emb = None
+            seg_embs.append((s_ms, e_ms, emb))
+
+    # Online centroid clustering on L2-normalized cam++ embeddings (pure Python, zero sklearn/umap dep)
+    clusters: list[dict] = []  # [{"sum": list[float], "centroid": list[float], "count": int}]
+    sentence_info: list[dict] = []
+    last_cid = 0
+    for s_ms, e_ms, emb in seg_embs:
+        if emb is None:
+            cid = last_cid
+        elif not clusters:
+            cid = 0
+            clusters.append({"sum": list(emb), "centroid": list(emb), "count": 1})
+        else:
+            best_cid, best_sim = max(
+                ((i, cosine_sim(emb, c["centroid"])) for i, c in enumerate(clusters)),
+                key=lambda x: x[1],
+            )
+            if best_sim >= cluster_threshold:
+                cid = best_cid
+                c = clusters[cid]
+                c["sum"] = [a + b for a, b in zip(c["sum"], emb)]
+                c["count"] += 1
+                c["centroid"] = l2_normalize(c["sum"])
+            else:
+                cid = len(clusters)
+                clusters.append({"sum": list(emb), "centroid": list(emb), "count": 1})
+        last_cid = cid
+        sentence_info.append({"start": s_ms, "end": e_ms, "spk": cid})
+
+    spk_map, raw_scores = match_clusters(
+        wav_path, sentence_info, spk_model, voiceprints, threshold=threshold
+    )
+
+    # Merge consecutive same-speaker windows into clean turns, capped at max_turn_s
+    max_turn_ms = int(max_turn_s * 1000)
+    turns: list[dict] = []
+    speakers: list[str] = []
+    for seg in sentence_info:
+        spk = spk_map.get(seg["spk"], "Speaker 1")
+        if spk not in speakers:
+            speakers.append(spk)
+        s_ms, e_ms = seg["start"], seg["end"]
+        if (
+            turns
+            and turns[-1]["speaker"] == spk
+            and (max(turns[-1]["end_ms"], e_ms) - turns[-1]["start_ms"]) <= max_turn_ms
+        ):
+            turns[-1]["end_ms"] = max(turns[-1]["end_ms"], e_ms)
+        else:
+            turns.append({"start_ms": s_ms, "end_ms": e_ms, "speaker": spk})
+
+    named_scores = {spk_map[cid]: round(sc, 3) for cid, sc in raw_scores.items() if cid in spk_map}
+    return turns, speakers, named_scores
 
 
 def extract_embedding(spk_model, wav_path: Path) -> list[float]:

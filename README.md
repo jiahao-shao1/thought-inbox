@@ -15,7 +15,7 @@ flowchart LR
     A["iPhone Shortcuts<br/>Voice Capture / QuickNote / NotesSync"] -->|"SSH forced-command<br/>(offline fallback to Shortcuts/thought-inbox/)"| B["Relay VPS<br/>ssh-ingest.sh"]
     B -->|"Public-key GPG encrypt<br/>(VPS CANNOT decrypt)"| C["VPS inbox/<br/>*.m4a.gpg / *.md.gpg / *.txt.gpg"]
     C -->|"cron: local/pull.sh<br/>flock + rrsync (+ optional proxy)"| D["Local Workstation inbox/<br/>ciphertext only"]
-    D -->|"On-demand: run_transcribe.sh<br/>--passphrase-file (0-cache)"| E["local/process.py<br/>Audio -> FunASR/Whisper<br/>md/txt -> direct merge (no ASR)"]
+    D -->|"On-demand: run_transcribe.sh<br/>--passphrase-file (0-cache)"| E["local/process.py<br/>Audio -> MLX / OpenAI-API / FunASR / Whisper<br/>md/txt -> direct merge (no ASR)"]
     E -->|"Encrypted Markdown + Archive"| F["journal/YYYY/YYYY-MM-DD.md.gpg<br/>archive/YYYY/MM/*.gpg"]
     F -->|"sync_wiki.sh / weekly_digest.py"| G["AI Agent / LLM Wiki<br/>(Claude Code, Obsidian, etc.)"]
 ```
@@ -26,7 +26,7 @@ iPhone (Voice / QuickNote / Apple Notes) ──SSH──▶ Relay VPS (public ke
          Local Workstation ◀──rrsync──────────────────┘  pull.sh (cron, ciphertext-only, flock + optional proxy)
               │
               ▼  run_transcribe.sh --passphrase-file <secret>  (on-demand, zero passphrase cache)
-         process.py ──┬── audio (.m4a/...) ─▶ Decrypt in 0700 tmpdir ─▶ FunASR (paraformer + cam++) / Whisper
+         process.py ──┬── audio (.m4a/...) ─▶ Decrypt in 0700 tmpdir ─▶ MLX (Qwen3/MiMo) / OpenAI-API / FunASR / Whisper (+ lazy cam++ >=30s)
                       └── text (.md/.txt)  ─▶ Decrypt & merge directly (skips ASR / GPU model loading)
               │
               ▼
@@ -44,7 +44,7 @@ iPhone (Voice / QuickNote / Apple Notes) ──SSH──▶ Relay VPS (public ke
 - **Never loses a thought offline (save-first design)**: Both `Capture` and `QuickNote` save a uniquely timestamped `.m4a` / `.md` file to `Shortcuts/thought-inbox/` *before* calling SSH, and delete that local copy only when the server reply begins with `SAVED_OK_ENCRYPTED`. Even when an offline SSH error aborts the shortcut immediately, zero data is lost — `ThoughtInbox-Backfill` dynamically retries whitelisted files (`m4a`/`md`/`txt`) with their original creation timestamps when network returns.
 - **Public-key-only relay VPS (fail-closed at rest)**: Your cheap cloud VPS holds **only your GPG public key** and a locked-down `ssh-ingest.sh` forced command. Incoming uploads stream through an in-memory FIFO directly into GPG encryption (plaintext never touches disk, and missing/invalid public keys fail closed instead of falling back to plaintext). Because the VPS never holds your private key, a post-hoc server breach or disk leak cannot decrypt any stored or historical audio/notes. *(Honest threat-model note: because encryption happens on the VPS during ingest rather than on-device in Shortcuts, an active real-time root compromise on the VPS at the exact moment of upload could still intercept the live SSH stream before encryption.)*
 - **Ciphertext-only background pull + on-demand decryption**: Your workstation cron (`local/pull.sh`) strictly pulls only `*.gpg` ciphertext into `inbox/` with `flock` anti-overlap and optional HTTP/SOCKS5 proxy fallback. Decryption and processing happen on demand via `local/run_transcribe.sh --passphrase-file <path>`, which flushes `gpg-agent` on exit and never caches your passphrase.
-- **Lazy ASR + multi-speaker diarization**: If `inbox/` contains only `.md.gpg` / `.txt.gpg` notes, `local/process.py` skips loading FunASR/Whisper completely. For audio, it uses FunASR `cam++` (collapsing short `<30s` solo notes) plus an encrypted local voiceprint store (`local/voiceprints.py`) so your voice is labeled `[Me]` and frequent contacts can be enrolled in one command.
+- **Lazy pluggable ASR + on-demand multi-speaker diarization**: If `inbox/` contains only `.md.gpg` / `.txt.gpg` notes, `local/process.py` skips loading any ASR/GPU models completely. For audio, choose Apple Silicon native **MLX** (`mlx-audio` with `Qwen3-ASR` / `MiMo-V2.5-ASR`, freeing unified RAM on exit), zero-heavy-dep **OpenAI-compatible API** (`SGLang-Omni` / `sglang_omni_mlx` / `/v1/audio/transcriptions`), `FunASR`, or `faster-whisper`. Short `<30s` solo notes skip loading `fsmn-vad` + `CAM++`; `≥30s` conversations lazily invoke `fsmn-vad` + `CAM++` + your encrypted local voiceprint store (`local/voiceprints.py`) to label `[Me]` and enrolled contacts.
 - **Agent / LLM Wiki native**: Outputs chronological, turn-merged daily Markdown (`journal/YYYY/YYYY-MM-DD.md.gpg`) with clear source tags (`Me`, `Note`, `Text`) plus `weekly_digest.py` and `harvest.py` ready to feed into Claude Code, Obsidian, or any personal LLM knowledge base.
 
 ---
@@ -84,7 +84,7 @@ thought-inbox/
 ├── local/
 │   ├── pull.sh                            # Ciphertext-only rsync pull (flock + optional proxy)
 │   ├── run_transcribe.sh                  # On-demand batch processing + cleanup wrapper
-│   ├── process.py                         # Multi-modal processor: FunASR/Whisper (audio) + direct md/txt merge
+│   ├── process.py                         # Multi-modal processor: MLX / OpenAI-API / FunASR / Whisper + CAM++ diarization + direct md/txt merge
 │   ├── voiceprints.py                     # Encrypted local voiceprint store (enroll / list / remove)
 │   ├── vjcrypt.py                         # GPG encrypt/decrypt/atomic-write helper
 │   ├── sync_wiki.sh                       # Mirror encrypted journals/reports into your LLM wiki
@@ -188,7 +188,11 @@ uv run --python 3.11 --with funasr --with modelscope --with "torch<2.16" --with 
 ```
 
 - When `inbox/` holds only `.md.gpg` / `.txt.gpg` notes, `local/process.py` runs directly without loading any ASR/GPU models.
-- Prefer Whisper for English-only or multilingual audio? Set `VJ_BACKEND=whisper` in `~/.thought-inbox/env` (uses `faster-whisper`, configurable via `VJ_WHISPER_MODEL=large-v3`).
+- **ASR Backends (`VJ_BACKEND` / `--backend`)**:
+  - **`mlx`** *(recommended on Apple Silicon)*: runs `mlx-audio` on-demand and releases unified memory on exit. Switch models via `VJ_MLX_MODEL` / `--mlx-model` (default `mlx-community/Qwen3-ASR-1.7B-8bit`, ~2.35 GB disk, ~3.9 GB peak Metal, ~0.06 RTF on M3 Pro; also supports `mlx-community/MiMo-V2.5-ASR-MLX-4bit`, ~6.8 GB disk incl. audio tokenizer) and optional domain hotwords (`VJ_MLX_HOTWORDS`). Clips `<30s` skip loading `fsmn-vad` + `CAM++`; clips `>=30s` lazily invoke `fsmn-vad` + `CAM++` speaker diarization.
+  - **`openai-api`** *(zero heavy local deps)*: sends `POST /v1/audio/transcriptions` using Python stdlib only — works out of the box with **SGLang-Omni** (`Qwen/Qwen3-ASR-1.7B`), `sglang_omni_mlx`, vLLM, or OpenAI Audio API (`VJ_OPENAI_BASE_URL`, `VJ_OPENAI_MODEL`, optional `VJ_OPENAI_API_KEY`).
+  - **`funasr`** *(Linux GPU default)*: `paraformer-zh` + `fsmn-vad` + `ct-punc` + `cam++` diarization.
+  - **`whisper`**: `faster-whisper` (`VJ_WHISPER_MODEL=large-v3`).
 
 ### 7. Weekly & Monthly LLM Digests
 
