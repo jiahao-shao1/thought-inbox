@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Secrets, keys, and local runtime state
+.env
+env
+*.gpg
+*.asc
+*.key
+*.pem
+*.log
+*.lock
+authorized_keys
+
+# Audio & personal data (never commit)
+*.m4a
+*.mp3
+*.wav
+*.aac
+*.caf
+*.ogg
+*.opus
+*.flac
+thought-inbox-data/
+voiceprints/
+
+# OS
+.DS_Store
+Thumbs.db

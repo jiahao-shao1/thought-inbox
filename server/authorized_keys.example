@@ -1,0 +1,8 @@
+# Place this at /home/vj/.ssh/authorized_keys (chmod 600) on your upload VPS.
+# Both keys are strictly locked down with `restrict` (no shell, no port/agent/X11 forwarding).
+
+# 1. Phone key (generated inside Apple Shortcuts) — can ONLY run ssh-ingest.sh
+command="/home/vj/thought-inbox/server/ssh-ingest.sh",restrict ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI_REPLACE_WITH_IPHONE_SHORTCUTS_PUBKEY iphone-shortcuts
+
+# 2. Local workstation pull key — can ONLY rsync from the inbox directory via rrsync
+command="/usr/bin/rrsync /home/vj/thought-inbox-data/inbox",restrict ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI_REPLACE_WITH_WORKSTATION_PULL_PUBKEY thought-inbox-pull
