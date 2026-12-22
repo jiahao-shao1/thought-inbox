@@ -89,6 +89,7 @@ BACKFILL_REPEAT_GROUP = "B1000001-0000-4000-8000-000000000004"
 BACKFILL_EXT_UUID = "B1000001-0000-4000-8000-000000000008"
 BACKFILL_MATCH_UUID = "B1000001-0000-4000-8000-00000000000B"
 BACKFILL_ALLOWED_GROUP = "B1000001-0000-4000-8000-00000000000C"
+BACKFILL_COUNT_UUID = "B1000001-0000-4000-8000-00000000000D"
 BACKFILL_CDATE_UUID = "B1000001-0000-4000-8000-000000000009"
 BACKFILL_FMT_DATE_UUID = "B1000001-0000-4000-8000-00000000000A"
 BACKFILL_SSH_UUID = "B1000001-0000-4000-8000-000000000005"
@@ -134,7 +135,7 @@ DEFAULT_SSH_USER = "vj"
 DEFAULT_NOTES_INBOX_FOLDER = "ThoughtInbox"
 AUDIO_SCRIPT_ARG = "m4a"
 NOTE_SCRIPT_ARG = "md"
-ALLOWED_EXT_REGEX = "^(m4a|mp3|wav|aac|caf|ogg|opus|flac|md|txt)$"
+DISALLOWED_EXT_REGEX = r"\A(?!(?:m4a|mp3|wav|aac|caf|ogg|opus|flac|md|txt)\z)[\s\S]*\z"
 # Strip all Unicode whitespace (\s, \p{Z} including U+3000 fullwidth space),
 # zero-width chars, and U+FFFC (Apple Notes attachment object placeholder).
 BLANK_OR_ATTACHMENT_REGEX = r"[\s\p{Z}" + "\u200b\u200c\u200d\ufeff\ufffc]+"
@@ -625,34 +626,44 @@ def build_backfill_workflow() -> dict[str, Any]:
                 "WFInput": variable_attachment("Repeat Item"),
             },
         },
-        # 5. Whitelist check (skips subdirectories, extensionless files, images, etc.)
+        # 5. Clear unsupported extensions without invoking the Match Text intent.
         {
-            "WFWorkflowActionIdentifier": "is.workflow.actions.text.match",
+            "WFWorkflowActionIdentifier": "is.workflow.actions.text.replace",
             "WFWorkflowActionParameters": {
                 "UUID": BACKFILL_MATCH_UUID,
-                "WFMatchTextCaseSensitive": False,
-                "WFMatchTextPattern": ALLOWED_EXT_REGEX,
-                "text": text_token_from_output(
+                "WFInput": text_token_from_output(
                     BACKFILL_EXT_UUID, "File Extension", coerce_to_text=False
                 ),
+                "WFReplaceTextFind": DISALLOWED_EXT_REGEX,
+                "WFReplaceTextReplace": "",
+                "WFReplaceTextCaseSensitive": False,
+                "WFReplaceTextRegularExpression": True,
             },
         },
-        # 6. Only process items matching the allowed extension whitelist
+        # 6. Count remaining characters
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.count",
+            "WFWorkflowActionParameters": {
+                "UUID": BACKFILL_COUNT_UUID,
+                "Input": action_output_attachment(BACKFILL_MATCH_UUID, "Updated Text"),
+                "WFCountType": "Characters",
+            },
+        },
+        # 7. Only process nonempty, allowed extensions
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
             "WFWorkflowActionParameters": {
                 "GroupingIdentifier": BACKFILL_ALLOWED_GROUP,
-                "WFCondition": 100,  # has any value
+                "WFCondition": 2,  # is greater than
                 "WFControlFlowMode": 0,
+                "WFNumberValue": "0",
                 "WFInput": {
                     "Type": "Variable",
-                    "Variable": action_output_attachment(
-                        BACKFILL_MATCH_UUID, "Matches"
-                    ),
+                    "Variable": action_output_attachment(BACKFILL_COUNT_UUID, "Count"),
                 },
             },
         },
-        # 7. Read original file creation date
+        # 8. Read original file creation date
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.properties.files",
             "WFWorkflowActionParameters": {
@@ -661,7 +672,7 @@ def build_backfill_workflow() -> dict[str, Any]:
                 "WFInput": variable_attachment("Repeat Item"),
             },
         },
-        # 8. Format Creation Date as ISO 8601 with time (WFTextTokenString)
+        # 9. Format Creation Date as ISO 8601 with time (WFTextTokenString)
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.format.date",
             "WFWorkflowActionParameters": {
@@ -673,7 +684,7 @@ def build_backfill_workflow() -> dict[str, Any]:
                 "WFISO8601IncludeTime": True,
             },
         },
-        # 9. Run Script Over SSH: "<ext> <ISO8601>"
+        # 10. Run Script Over SSH: "<ext> <ISO8601>"
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.runsshscript",
             "WFWorkflowActionParameters": {
@@ -692,7 +703,7 @@ def build_backfill_workflow() -> dict[str, Any]:
                 "WFSSHUser": DEFAULT_SSH_USER,
             },
         },
-        # 10. Strictly require reply to BEGIN WITH "SAVED_OK_ENCRYPTED"
+        # 11. Strictly require reply to BEGIN WITH "SAVED_OK_ENCRYPTED"
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
             "WFWorkflowActionParameters": {
@@ -708,7 +719,7 @@ def build_backfill_workflow() -> dict[str, Any]:
                 },
             },
         },
-        # 11. Delete local Repeat Item after confirmed encrypted receipt
+        # 12. Delete local Repeat Item after confirmed encrypted receipt
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.file.delete",
             "WFWorkflowActionParameters": {
@@ -717,7 +728,7 @@ def build_backfill_workflow() -> dict[str, Any]:
                 "WFInput": variable_attachment("Repeat Item"),
             },
         },
-        # 12. End If (SAVED_OK_ENCRYPTED)
+        # 13. End If (SAVED_OK_ENCRYPTED)
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
             "WFWorkflowActionParameters": {
@@ -725,7 +736,7 @@ def build_backfill_workflow() -> dict[str, Any]:
                 "WFControlFlowMode": 2,
             },
         },
-        # 13. End If (whitelisted extension)
+        # 14. End If (whitelisted extension)
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
             "WFWorkflowActionParameters": {
@@ -733,7 +744,7 @@ def build_backfill_workflow() -> dict[str, Any]:
                 "WFControlFlowMode": 2,
             },
         },
-        # 14. End Repeat
+        # 15. End Repeat
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.repeat.each",
             "WFWorkflowActionParameters": {
@@ -741,7 +752,7 @@ def build_backfill_workflow() -> dict[str, Any]:
                 "WFControlFlowMode": 2,
             },
         },
-        # 15. End If (folder exists)
+        # 16. End If (folder exists)
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
             "WFWorkflowActionParameters": {
@@ -1294,7 +1305,6 @@ def build_notessync_workflow(*, icloud: bool = False) -> dict[str, Any]:
         {
             "ActionIndex": find_action_index_by_uuid(actions, NOTESYNC_MOVE_UUID),
             "Category": "Parameter",
-            "DefaultValue": "",
             "ParameterKey": "container",
             "Text": "Destination Apple Notes folder for synced notes (e.g. ThoughtInbox-Synced)",
         },

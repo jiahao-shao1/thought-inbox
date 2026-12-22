@@ -117,6 +117,43 @@ class ShortcutTests(unittest.TestCase):
             with self.subTest(host=host):
                 self.build("--mode", "all", "--host", host, invalid="--host")
 
+    def test_backfill_extension_filter(self):
+        workflow = self.build()["Backfill"]
+        actions = workflow["WFWorkflowActions"]
+        ids = [a[ACTION].removeprefix("is.workflow.actions.") for a in actions]
+        self.assertNotIn("text.match", ids)
+        self.assertEqual(ids[5:8], ["text.replace", "count", "conditional"])
+        ext, replace, count, guard = [a[PARAM] for a in actions[4:8]]
+        self.assertEqual(replace["WFInput"], build_shortcuts.text_token_from_output(
+            ext["UUID"], "File Extension", coerce_to_text=False))
+        self.assertEqual(replace["WFReplaceTextFind"],
+                         r"\A(?!(?:m4a|mp3|wav|aac|caf|ogg|opus|flac|md|txt)\z)[\s\S]*\z")
+        self.assertEqual(replace["WFReplaceTextReplace"], "")
+        self.assertIs(replace["WFReplaceTextCaseSensitive"], False)
+        self.assertIs(replace["WFReplaceTextRegularExpression"], True)
+        self.assertEqual(count["Input"], build_shortcuts.action_output_attachment(
+            replace["UUID"], "Updated Text"))
+        self.assertEqual(count["WFCountType"], "Characters")
+        self.assertEqual(guard["WFInput"], {
+            "Type": "Variable",
+            "Variable": build_shortcuts.action_output_attachment(count["UUID"], "Count"),
+        })
+        self.assertEqual((guard["WFControlFlowMode"], guard["WFCondition"],
+                          guard["WFNumberValue"]), (0, 2, "0"))
+        self.assertEqual(actions[10][ACTION], SSH)
+        self.assertEqual([q["ActionIndex"] for q in workflow["WFWorkflowImportQuestions"]],
+                         [10, 10, 10])
+
+    def test_notes_destination_question(self):
+        workflows = self.build("--mode", "all")
+        for name in ("NotesSync", "NotesSync-iCloud"):
+            with self.subTest(name=name):
+                workflow = workflows[name]
+                question, = [q for q in workflow["WFWorkflowImportQuestions"]
+                             if q["ParameterKey"] == "container"]
+                self.assertNotIn("DefaultValue", question)
+                self.assertEqual(workflow["WFWorkflowActions"][question["ActionIndex"]][ACTION], MOVE)
+
     def test_all_graphs(self):
         workflows = self.build("--mode", "all")
         self.assertEqual(set(workflows), VPS | CLOUD)

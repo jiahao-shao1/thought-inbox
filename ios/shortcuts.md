@@ -57,6 +57,7 @@ Apple Shortcuts stores its SSH key locally inside the iPhone Secure Enclave/Keyc
 - **Backfill Automation**: Open **Shortcuts → Automation → +** → choose **Charger: Is Connected** (or a daily schedule) → **Run Immediately** → run **ThoughtInbox-Backfill**.
 - **NotesSync (Foreground Trigger Recommended)**: Apple Notes' `Move Notes to Folder` action declares `openAppWhenRun: true` (it brings Notes to the foreground), so **trigger `ThoughtInbox-NotesSync` manually in the foreground** (e.g. from your Home Screen or Control Center after a flight) rather than from a locked-screen silent automation.
   - **One-time source folder binding (fail-closed by design)**: Apple's `Find Notes` filter parameter cannot be populated via Import Questions and rejects dynamic `Ask Each Time` / `Text` variables at runtime (`ActionRowProcessing Code=1`). Therefore `Find Notes` ships with `Folder is Choose` (unset), which **fails closed with 0 notes** so it can never touch your personal notes before setup. After importing `ThoughtInbox-NotesSync`, open it once in the Shortcuts editor, tap **Choose** in **Find Note where Folder is Choose**, and select your `ThoughtInbox` folder. An additional `Expected source folder name` check inside the loop blocks notes from differently named folders (pinning the exact `FolderEntity` also avoids ambiguity if you keep identically named folders across multiple Notes accounts).
+  - **Mac → iPhone via iCloud**. On iOS 26, a Notes folder (`FolderEntity`) selected on Mac may fail to resolve on iPhone and cause a `ToolDialogHandler` error. Open `ThoughtInbox-NotesSync` in the iPhone editor once and reselect `ThoughtInbox` in **Find Notes** and `ThoughtInbox-Synced` in **Move Notes to Folder**.
 
 ---
 
@@ -108,8 +109,9 @@ If you prefer building the actions by hand in the Shortcuts editor:
    - **Get Contents of Folder**: *File*
    - **Repeat with Each** item in *Folder Contents*:
      - **Get Details of Files**: *File Extension* of **Repeat Item**
-     - **Match Text**: `^(m4a|mp3|wav|aac|caf|ogg|opus|flac|md|txt)$` (Case Sensitive OFF)
-     - **If** *Matches* **has any value**:
+     - **Replace Text** in *File Extension* with an empty string using `\A(?!(?:m4a|mp3|wav|aac|caf|ogg|opus|flac|md|txt)\z)[\s\S]*\z` (Regular Expression ON, Case Sensitive OFF)
+     - **Count** characters in *Updated Text*
+     - **If** *Count* **is greater than 0**:
        - **Get Details of Files**: *Creation Date* of **Repeat Item** → **Format Date** (`ISO 8601`, Include Time)
        - **Run Script Over SSH** (Input **Repeat Item**, Script `<File Extension> <Formatted Date>`)
        - **If** *Shell Script Result* (as Text) **begins with** `SAVED_OK_ENCRYPTED`:
