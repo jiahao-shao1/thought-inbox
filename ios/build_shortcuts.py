@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build (and optionally sign on macOS) Apple Shortcuts for thought-inbox.
 
-Generates four QA-hardened, self-contained shortcuts with interactive Import
+By default generates four QA-hardened, self-contained shortcuts with interactive Import
 Questions (VPS Host, Port, Username — plus Apple Notes folder guards for
 NotesSync) so users never have to drag actions manually or edit hardcoded
 server addresses:
@@ -45,6 +45,9 @@ server addresses:
                                     `SAVED_OK_ENCRYPTED` -> summary notification.
 
 Usage:
+  # iCloud Drive only, or use --mode all for both sets:
+  python3 ios/build_shortcuts.py --mode icloud
+
   # On macOS (builds and signs for anyone via Apple's `shortcuts sign`):
   python3 ios/build_shortcuts.py
 
@@ -55,9 +58,12 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import os
 import pathlib
 import plistlib
+import secrets
 import shutil
+import stat
 import subprocess
 import tempfile
 from typing import Any
@@ -314,9 +320,26 @@ def wrap_workflow(
     *,
     icon_color: int,
     icon_glyph: int,
+    icloud_prefix: str | None = None,
     extra_import_questions: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    questions = make_ssh_import_questions(actions)
+    if icloud_prefix:
+        # Shared actions retain their suffixes, including nested magic variables.
+        def namespace_ids(value: Any) -> None:
+            if isinstance(value, list):
+                for item in value:
+                    namespace_ids(item)
+            elif isinstance(value, dict):
+                for key, item in value.items():
+                    if key in ("UUID", "OutputUUID", "GroupingIdentifier"):
+                        value[key] = icloud_prefix + item[8:]
+                    else:
+                        namespace_ids(item)
+
+        namespace_ids(actions)
+        questions = []
+    else:
+        questions = make_ssh_import_questions(actions)
     if extra_import_questions:
         questions.extend(extra_import_questions)
     return {
@@ -337,7 +360,62 @@ def wrap_workflow(
     }
 
 
-def build_capture_workflow() -> dict[str, Any]:
+def save_actions(
+    source_id: str, source_name: str, timestamp_id: str, extension: str,
+    rename_id: str, mkdir_id: str, save_id: str,
+) -> list[dict[str, Any]]:
+    """Save the original input, never the stripped text used for validation."""
+    return [
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.setitemname",
+            "WFWorkflowActionParameters": {
+                "UUID": rename_id,
+                "WFDontIncludeFileExtension": True,
+                "WFInput": action_output_attachment(source_id, source_name),
+                "WFName": text_token_string(
+                    [
+                        action_output_value(timestamp_id, "Formatted Date"),
+                        f".{extension}",
+                    ]
+                ),
+            },
+        },
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.file.createfolder",
+            "WFWorkflowActionParameters": {
+                "UUID": mkdir_id,
+                "WFFilePath": FALLBACK_SUBDIR,
+                "WFFolder": SHORTCUTS_ROOT_FOLDER,
+            },
+        },
+        {
+            "WFWorkflowActionIdentifier": "is.workflow.actions.documentpicker.save",
+            "WFWorkflowActionParameters": {
+                "UUID": save_id,
+                "WFAskWhereToSave": False,
+                "WFFileDestinationPath": f"{FALLBACK_SUBDIR}/",
+                "WFFolder": SHORTCUTS_ROOT_FOLDER,
+                "WFInput": action_output_attachment(
+                    rename_id, "Renamed Item"
+                ),
+                "WFSaveFileOverwrite": False,
+            },
+        },
+    ]
+
+
+def saved_notification(message: str) -> dict[str, Any]:
+    return {
+        "WFWorkflowActionIdentifier": "is.workflow.actions.notification",
+        "WFWorkflowActionParameters": {
+            "WFNotificationActionBody": message,
+            "WFNotificationActionSound": True,
+            "WFNotificationActionTitle": NOTIFICATION_TITLE,
+        },
+    }
+
+
+def build_capture_workflow(*, icloud: bool = False) -> dict[str, Any]:
     """Shortcut A: ThoughtInbox-Capture (save-first zero-loss voice capture)."""
     actions: list[dict[str, Any]] = [
         # 0. Record Audio (Immediately -> On Tap)
@@ -370,6 +448,8 @@ def build_capture_workflow() -> dict[str, Any]:
                 "WFDateFormatStyle": "Custom",
             },
         },
+    ]
+    upload_date = [
         # 3. Format ISO 8601 timestamp with time for ssh-ingest.sh
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.format.date",
@@ -382,46 +462,14 @@ def build_capture_workflow() -> dict[str, Any]:
                 "WFISO8601IncludeTime": True,
             },
         },
-        # 4. Name recording uniquely "<yyyyMMddTHHmmss>.m4a"
-        {
-            "WFWorkflowActionIdentifier": "is.workflow.actions.setitemname",
-            "WFWorkflowActionParameters": {
-                "UUID": CAPTURE_RENAME_UUID,
-                "WFDontIncludeFileExtension": True,
-                "WFInput": action_output_attachment(
-                    CAPTURE_RECORD_UUID, "Recorded Audio"
-                ),
-                "WFName": text_token_string(
-                    [
-                        action_output_value(CAPTURE_FILETS_UUID, "Formatted Date"),
-                        f".{AUDIO_SCRIPT_ARG}",
-                    ]
-                ),
-            },
-        },
-        # 5. Ensure Shortcuts/thought-inbox/ exists (idempotent)
-        {
-            "WFWorkflowActionIdentifier": "is.workflow.actions.file.createfolder",
-            "WFWorkflowActionParameters": {
-                "UUID": CAPTURE_MKDIR_UUID,
-                "WFFilePath": FALLBACK_SUBDIR,
-                "WFFolder": SHORTCUTS_ROOT_FOLDER,
-            },
-        },
-        # 6. Save BEFORE SSH so offline SSH errors never lose the recording
-        {
-            "WFWorkflowActionIdentifier": "is.workflow.actions.documentpicker.save",
-            "WFWorkflowActionParameters": {
-                "UUID": CAPTURE_SAVE_UUID,
-                "WFAskWhereToSave": False,
-                "WFFileDestinationPath": f"{FALLBACK_SUBDIR}/",
-                "WFFolder": SHORTCUTS_ROOT_FOLDER,
-                "WFInput": action_output_attachment(
-                    CAPTURE_RENAME_UUID, "Renamed Item"
-                ),
-                "WFSaveFileOverwrite": False,
-            },
-        },
+    ]
+    if not icloud:
+        actions.extend(upload_date)
+    actions.extend(save_actions(
+        CAPTURE_RECORD_UUID, "Recorded Audio", CAPTURE_FILETS_UUID, AUDIO_SCRIPT_ARG,
+        CAPTURE_RENAME_UUID, CAPTURE_MKDIR_UUID, CAPTURE_SAVE_UUID,
+    ))
+    upload = [
         # 7. Run Script Over SSH: "m4a <ISO8601>"
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.runsshscript",
@@ -506,8 +554,10 @@ def build_capture_workflow() -> dict[str, Any]:
             },
         },
     ]
+    actions.extend([saved_notification("Saved to iCloud Thought Inbox")] if icloud else upload)
     return wrap_workflow(
         actions,
+        icloud_prefix="E1000001" if icloud else None,
         icon_color=4282601983,  # Coral red
         icon_glyph=59746,       # Microphone
     )
@@ -705,7 +755,7 @@ def build_backfill_workflow() -> dict[str, Any]:
     )
 
 
-def build_quicknote_workflow() -> dict[str, Any]:
+def build_quicknote_workflow(*, icloud: bool = False) -> dict[str, Any]:
     """Shortcut C: ThoughtInbox-QuickNote (save-first zero-loss typed note)."""
     actions: list[dict[str, Any]] = [
         # 0. Ask for multi-line text input
@@ -780,6 +830,8 @@ def build_quicknote_workflow() -> dict[str, Any]:
                 "WFDateFormatStyle": "Custom",
             },
         },
+    ]
+    upload_date = [
         # 6. Format ISO 8601 timestamp with time for ssh-ingest.sh
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.format.date",
@@ -792,46 +844,14 @@ def build_quicknote_workflow() -> dict[str, Any]:
                 "WFISO8601IncludeTime": True,
             },
         },
-        # 7. Name the text item "<yyyyMMddTHHmmss>.md"
-        {
-            "WFWorkflowActionIdentifier": "is.workflow.actions.setitemname",
-            "WFWorkflowActionParameters": {
-                "UUID": QUICKNOTE_RENAME_UUID,
-                "WFDontIncludeFileExtension": True,
-                "WFInput": action_output_attachment(
-                    QUICKNOTE_ASK_UUID, "Provided Input"
-                ),
-                "WFName": text_token_string(
-                    [
-                        action_output_value(QUICKNOTE_FILETS_UUID, "Formatted Date"),
-                        f".{NOTE_SCRIPT_ARG}",
-                    ]
-                ),
-            },
-        },
-        # 8. Ensure Shortcuts/thought-inbox/ exists (idempotent)
-        {
-            "WFWorkflowActionIdentifier": "is.workflow.actions.file.createfolder",
-            "WFWorkflowActionParameters": {
-                "UUID": QUICKNOTE_MKDIR_UUID,
-                "WFFilePath": FALLBACK_SUBDIR,
-                "WFFolder": SHORTCUTS_ROOT_FOLDER,
-            },
-        },
-        # 9. Save BEFORE SSH so offline SSH aborts never lose the note
-        {
-            "WFWorkflowActionIdentifier": "is.workflow.actions.documentpicker.save",
-            "WFWorkflowActionParameters": {
-                "UUID": QUICKNOTE_SAVE_UUID,
-                "WFAskWhereToSave": False,
-                "WFFileDestinationPath": f"{FALLBACK_SUBDIR}/",
-                "WFFolder": SHORTCUTS_ROOT_FOLDER,
-                "WFInput": action_output_attachment(
-                    QUICKNOTE_RENAME_UUID, "Renamed Item"
-                ),
-                "WFSaveFileOverwrite": False,
-            },
-        },
+    ]
+    if not icloud:
+        actions.extend(upload_date)
+    actions.extend(save_actions(
+        QUICKNOTE_ASK_UUID, "Provided Input", QUICKNOTE_FILETS_UUID, NOTE_SCRIPT_ARG,
+        QUICKNOTE_RENAME_UUID, QUICKNOTE_MKDIR_UUID, QUICKNOTE_SAVE_UUID,
+    ))
+    upload = [
         # 10. Upload saved .md file over SSH forced-command: "md <ISO8601>"
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.runsshscript",
@@ -915,6 +935,8 @@ def build_quicknote_workflow() -> dict[str, Any]:
                 "WFControlFlowMode": 2,
             },
         },
+    ]
+    end_guard = [
         # 17. End If (non-empty)
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
@@ -924,14 +946,17 @@ def build_quicknote_workflow() -> dict[str, Any]:
             },
         },
     ]
+    actions.extend([saved_notification("Note saved to iCloud Thought Inbox")] if icloud else upload)
+    actions.extend(end_guard)
     return wrap_workflow(
         actions,
+        icloud_prefix="F1000001" if icloud else None,
         icon_color=4271458815,  # Amber / gold
         icon_glyph=59822,       # Compose / pencil
     )
 
 
-def build_notessync_workflow() -> dict[str, Any]:
+def build_notessync_workflow(*, icloud: bool = False) -> dict[str, Any]:
     """Shortcut D: ThoughtInbox-NotesSync (FolderEntity query + Body extraction + strict guards)."""
     note_folder_agg = [
         {
@@ -961,6 +986,10 @@ def build_notessync_workflow() -> dict[str, Any]:
         }
     ]
 
+    date_format = (
+        {"WFDateFormatStyle": "Custom", "WFDateFormat": "yyyyMMdd'T'HHmmss"}
+        if icloud else {"WFDateFormatStyle": "ISO 8601", "WFISO8601IncludeTime": True}
+    )
     actions: list[dict[str, Any]] = [
         # 0. Expected source folder name safety guard (Import Question)
         {
@@ -1085,7 +1114,7 @@ def build_notessync_workflow() -> dict[str, Any]:
                 "WFNumberValue": "0",
             },
         },
-        # 8. Format note's original Creation Date as ISO 8601 with time (WFTextTokenString)
+        # 8. Format the original Creation Date for the filename or SSH upload
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.format.date",
             "WFWorkflowActionParameters": {
@@ -1097,10 +1126,18 @@ def build_notessync_workflow() -> dict[str, Any]:
                         )
                     ]
                 ),
-                "WFDateFormatStyle": "ISO 8601",
-                "WFISO8601IncludeTime": True,
+                **date_format,
             },
         },
+    ]
+    if icloud:
+        actions.extend(save_actions(
+            NOTESYNC_BODY_UUID, "Text", NOTESYNC_FMTDATE_UUID, NOTE_SCRIPT_ARG,
+            "A2000001-0000-4000-8000-000000000010",
+            "A2000001-0000-4000-8000-000000000011",
+            "A2000001-0000-4000-8000-000000000012",
+        ))
+    upload = [
         # 9. Upload extracted Note.Body over SSH with "md <ISO8601>"
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.runsshscript",
@@ -1137,6 +1174,10 @@ def build_notessync_workflow() -> dict[str, Any]:
                 },
             },
         },
+    ]
+    if not icloud:
+        actions.extend(upload)
+    actions.extend([
         # 11. Move synced note to destination folder (configured via Import Question)
         {
             "WFWorkflowActionIdentifier": "com.apple.mobilenotes.MoveNotesToFolderLinkAction",
@@ -1154,6 +1195,8 @@ def build_notessync_workflow() -> dict[str, Any]:
                 "WFVariableName": "SyncedNotes",
             },
         },
+    ])
+    end_upload_guard = [
         # 13. End If (SAVED_OK_ENCRYPTED)
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
@@ -1162,6 +1205,10 @@ def build_notessync_workflow() -> dict[str, Any]:
                 "WFControlFlowMode": 2,
             },
         },
+    ]
+    if not icloud:
+        actions.extend(end_upload_guard)
+    actions.extend([
         # 14. End If (Count > 0 non-blank characters)
         {
             "WFWorkflowActionIdentifier": "is.workflow.actions.conditional",
@@ -1217,7 +1264,7 @@ def build_notessync_workflow() -> dict[str, Any]:
                     [
                         "Synced ",
                         action_output_value(NOTESYNC_COUNT_UUID, "Count"),
-                        " note(s) to Thought Inbox",
+                        " note(s) to iCloud Thought Inbox" if icloud else " note(s) to Thought Inbox",
                     ]
                 ),
                 "WFNotificationActionSound": True,
@@ -1232,7 +1279,7 @@ def build_notessync_workflow() -> dict[str, Any]:
                 "WFControlFlowMode": 2,
             },
         },
-    ]
+    ])
 
     extra_questions = [
         {
@@ -1256,10 +1303,78 @@ def build_notessync_workflow() -> dict[str, Any]:
         icon_color=431817727,   # Green
         icon_glyph=59751,       # Note / document
         extra_import_questions=extra_questions,
+        icloud_prefix="A2000001" if icloud else None,
     )
 
 
-def sign_shortcut(unsigned_path: pathlib.Path, signed_path: pathlib.Path, mode: str) -> None:
+def is_inside_protected_dir(path: pathlib.Path, protected: pathlib.Path) -> bool:
+    protected = protected.resolve()
+    protected_exists = protected.exists()
+    # normcase alone does not fold case on macOS, even on case-insensitive APFS.
+    protected_name = os.path.normcase(protected).casefold()
+    for candidate in (path, path.resolve(strict=False)):
+        for ancestor in (candidate, *candidate.parents):
+            if protected_exists and ancestor.exists() and os.path.samefile(ancestor, protected):
+                return True
+            if os.path.normcase(ancestor.absolute()).casefold() == protected_name:
+                return True
+    return False
+
+
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+def pinned_inside_protected_dir(out_dir_fd: int, protected: pathlib.Path) -> bool:
+    try:
+        protected_stat = os.stat(protected)
+    except FileNotFoundError:
+        return False
+    # samestat compares (st_dev, st_ino). Walk the pinned tree independently
+    # of the path, whose ancestors could have changed during open.
+    cur = os.dup(out_dir_fd)
+    try:
+        while True:
+            current = os.fstat(cur)
+            if os.path.samestat(current, protected_stat):
+                return True
+            parent = os.open("..", DIR_FLAGS, dir_fd=cur)
+            os.close(cur)
+            cur = parent
+            if os.path.samestat(current, os.fstat(cur)):
+                return False
+    finally:
+        os.close(cur)
+
+
+def reject_symlink(out_dir_fd: int, filename: str) -> None:
+    try:
+        entry = os.lstat(filename, dir_fd=out_dir_fd)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(entry.st_mode):
+        raise ValueError(f"Refusing to overwrite symlink: {filename}")
+
+
+def write_output(out_dir_fd: int, filename: str, payload: bytes) -> None:
+    reject_symlink(out_dir_fd, filename)
+    tmp_name = f".{filename}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+    fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                 0o644, dir_fd=out_dir_fd)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+            os.fchmod(fh.fileno(), 0o644)
+        reject_symlink(out_dir_fd, filename)
+        os.replace(tmp_name, filename, src_dir_fd=out_dir_fd, dst_dir_fd=out_dir_fd)
+    except BaseException:
+        try:
+            os.unlink(tmp_name, dir_fd=out_dir_fd)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def sign_shortcut(unsigned_path: pathlib.Path, mode: str) -> bytes:
     shortcuts_bin = shutil.which("shortcuts")
     if not shortcuts_bin:
         raise RuntimeError(
@@ -1267,11 +1382,11 @@ def sign_shortcut(unsigned_path: pathlib.Path, signed_path: pathlib.Path, mode: 
             "or pass --unsigned-only to emit raw plist .shortcut files."
         )
     # Sign into a disposable staging path inside a temp dir, then copy bytes
-    # into `signed_path` as a fresh inode. On macOS 26+, `siriactionsd` can
+    # into a fresh output inode. On macOS 26+, `siriactionsd` can
     # asynchronously unlink paths passed directly to `shortcuts sign --output`
     # when its internal WFFileRepresentation expires a few minutes later.
     with tempfile.TemporaryDirectory(prefix="thought-inbox-sign-") as sign_tmp:
-        staged_out = pathlib.Path(sign_tmp) / signed_path.name
+        staged_out = pathlib.Path(sign_tmp) / unsigned_path.name
         cmd = [
             shortcuts_bin,
             "sign",
@@ -1288,11 +1403,8 @@ def sign_shortcut(unsigned_path: pathlib.Path, signed_path: pathlib.Path, mode: 
             raise RuntimeError(f"`shortcuts sign` failed for {unsigned_path.name}: {msg}")
         payload = staged_out.read_bytes()
     if not payload.startswith(b"AEA1"):
-        raise RuntimeError(f"Signed output for {signed_path.name} is not an AEA1 archive")
-    tmp_dest = signed_path.with_name(f".{signed_path.name}.tmp")
-    tmp_dest.write_bytes(payload)
-    tmp_dest.chmod(0o644)
-    tmp_dest.replace(signed_path)
+        raise RuntimeError(f"Signed output for {unsigned_path.name} is not an AEA1 archive")
+    return payload
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1317,34 +1429,92 @@ def main(argv: list[str] | None = None) -> int:
         default="anyone",
         help="Signing mode passed to `shortcuts sign` (default: anyone).",
     )
+    parser.add_argument("--mode", choices=("vps", "icloud", "all"), default="vps")
+    parser.add_argument("--host", help="Pre-fill VPS SSH host")
+    parser.add_argument("--port", type=int, help="Pre-fill VPS SSH port")
+    parser.add_argument("--user", help="Pre-fill VPS SSH username")
     args = parser.parse_args(argv)
+    if args.port is not None and not 1 <= args.port <= 65535:
+        parser.error("--port must be in 1..65535")
+    personalized = any(v is not None for v in (args.host, args.port, args.user))
 
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-    workflows = {
-        "ThoughtInbox-Capture.shortcut": build_capture_workflow(),
-        "ThoughtInbox-Backfill.shortcut": build_backfill_workflow(),
-        "ThoughtInbox-QuickNote.shortcut": build_quicknote_workflow(),
-        "ThoughtInbox-NotesSync.shortcut": build_notessync_workflow(),
+    refusal = (
+        "Refusing to write pre-filled SSH parameters into ios/dist/; "
+        "pass an explicit --out-dir outside the repo (e.g. /tmp/ti-setup)."
+    )
+    if personalized and is_inside_protected_dir(args.out_dir, default_out):
+        parser.error(refusal)
+    try:
+        args.out_dir.mkdir(parents=True)
+    except FileExistsError:
+        pass  # O_NOFOLLOW | O_DIRECTORY validates the existing entry.
+    try:
+        out_dir_fd = os.open(args.out_dir, DIR_FLAGS)
+    except OSError as exc:
+        parser.error(f"Refusing unsafe or inaccessible output directory: {exc}")
+    try:
+        if personalized and (
+            pinned_inside_protected_dir(out_dir_fd, default_out)
+            or is_inside_protected_dir(args.out_dir, default_out)
+        ):
+            parser.error(refusal)
+        return build_outputs(args, out_dir_fd, default_out if personalized else None)
+    except ValueError as exc:
+        parser.error(str(exc))
+    finally:
+        os.close(out_dir_fd)
+
+
+def build_outputs(args: argparse.Namespace, out_dir_fd: int,
+                  protected: pathlib.Path | None) -> int:
+    builders = {
+        "Capture": build_capture_workflow,
+        "Backfill": build_backfill_workflow,
+        "QuickNote": build_quicknote_workflow,
+        "NotesSync": build_notessync_workflow,
     }
+    workflows = {}
+    if args.mode in ("vps", "all"):
+        values = {"WFSSHHost": args.host, "WFSSHPort": args.port, "WFSSHUser": args.user}
+        for name, build in builders.items():
+            workflow = build()
+            remaining = []
+            for question in workflow["WFWorkflowImportQuestions"]:
+                key = question["ParameterKey"]
+                if values.get(key) is None:
+                    remaining.append(question)
+                else:
+                    action = workflow["WFWorkflowActions"][question["ActionIndex"]]
+                    action["WFWorkflowActionParameters"][key] = str(values[key])
+            workflow["WFWorkflowImportQuestions"] = remaining
+            workflows[f"ThoughtInbox-{name}.shortcut"] = workflow
+    if args.mode in ("icloud", "all"):
+        for name, build in builders.items():
+            if name != "Backfill":
+                workflows[f"ThoughtInbox-{name}-iCloud.shortcut"] = build(icloud=True)
+
+    # Validate the entire batch before publishing even the first shortcut.
+    for filename in workflows:
+        reject_symlink(out_dir_fd, filename)
+        # Keep refusing symlinks at the former predictable staging name.
+        reject_symlink(out_dir_fd, f".{filename}.tmp")
 
     with tempfile.TemporaryDirectory(prefix="thought-inbox-shortcuts-") as tmp:
         tmp_dir = pathlib.Path(tmp)
         for filename, data in workflows.items():
-            target = args.out_dir / filename
             if args.unsigned_only:
-                with target.open("wb") as fh:
-                    plistlib.dump(data, fh, fmt=plistlib.FMT_BINARY)
-                target.chmod(0o644)
-                print(f"Wrote unsigned: {target} ({target.stat().st_size} bytes)")
+                payload = plistlib.dumps(data, fmt=plistlib.FMT_BINARY)
+                label = "unsigned"
             else:
                 unsigned = tmp_dir / filename
-                with unsigned.open("wb") as fh:
+                if protected is not None and is_inside_protected_dir(unsigned, protected):
+                    raise ValueError("Refusing to stage personalized output in ios/dist/")
+                with unsigned.open("xb") as fh:
                     plistlib.dump(data, fh, fmt=plistlib.FMT_BINARY)
-                sign_shortcut(unsigned, target, mode=args.sign_mode)
-                print(
-                    f"Wrote signed ({args.sign_mode}): {target} "
-                    f"({target.stat().st_size} bytes)"
-                )
+                payload = sign_shortcut(unsigned, mode=args.sign_mode)
+                label = f"signed ({args.sign_mode})"
+            write_output(out_dir_fd, filename, payload)
+            print(f"Wrote {label}: {args.out_dir / filename} ({len(payload)} bytes)")
     return 0
 
 
