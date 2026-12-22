@@ -9,7 +9,7 @@ export HOME="$tmp" GNUPGHOME="$tmp/keys" TZ=UTC0
 export VJ_ENV_FILE="$tmp/env" VJ_DATA="$tmp/data" VJ_GPG_HOME="$GNUPGHOME"
 export VJ_ICLOUD_DIR="$tmp/mock Cloud" VJ_TRANSPORT=icloud
 export VJ_ALLOW_PLAINTEXT=0 VJ_ICLOUD_DELETE_AFTER_ENCRYPT=1 VJ_ICLOUD_MIN_AGE_S=0
-export VJ_ICLOUD_SETTLE_S=0 VJ_ALLOW_PUBKEY_ONLY=0
+export VJ_ICLOUD_ALLOW_UNVERIFIED_DELETE=0 VJ_ICLOUD_SETTLE_S=0 VJ_ALLOW_PUBKEY_ONLY=0
 unset VJ_PUBKEY VJ_GPG_RECIPIENT
 trap 'gpgconf --kill gpg-agent || true; rm -rf "$tmp"' EXIT
 trap 'echo "FAIL line $LINENO" >&2' ERR
@@ -108,6 +108,32 @@ rm "$inbox"/20261222T160000*.txt.gpg
 gpgconf --homedir "$tmp/public" --kill gpg-agent
 echo 'PASS public-only keyring refused by default and explicit opt-out decrypts'
 
+# Snapshot the old secret subkey, then import only the public rotation.
+rotated="$tmp/rotated"
+mkdir -m 700 "$rotated"
+generate() {
+  gpg --batch --pinentry-mode loopback --passphrase '' "$@"
+}
+generate --quick-generate-key 'Rotation <rotation@example.invalid>' ed25519 cert 0
+primary=$(gpg --with-colons --list-keys rotation@example.invalid | awk -F: '$1=="fpr"{print $10;exit}')
+generate --quick-add-key "$primary" cv25519 encr 0
+generate --export-secret-keys "$primary" | gpg --homedir "$rotated" --batch --quiet --import
+sleep 1
+generate --quick-add-key "$primary" cv25519 encr 0
+gpg --export "$primary" | gpg --homedir "$rotated" --batch --quiet --import
+gpg --homedir "$rotated" --with-colons --list-secret-keys "$primary" |
+  awk -F: '$1=="ssb" {n++; stub[n]=$15} END {exit !(n==2 && stub[1]=="+" && stub[2]=="#")}'
+cp "$tmp/note" "$cloud/20261222T160001.md"
+VJ_GPG_HOME="$rotated" VJ_GPG_RECIPIENT="$primary" expect_failure "$icloud"
+count_files 5
+cmp "$tmp/note" "$cloud/20261222T160001.md"
+VJ_GPG_HOME="$rotated" VJ_GPG_RECIPIENT="$primary" VJ_ALLOW_PUBKEY_ONLY=1 "$icloud"
+[[ ! -e "$cloud/20261222T160001.md" ]]
+check_payload note "$inbox"/20261222T160001*.md.gpg
+rm "$inbox"/20261222T160001*.md.gpg
+gpgconf --homedir "$rotated" --kill gpg-agent
+echo 'PASS rotated public-only encryption subkey refused unless explicitly allowed'
+
 # Modify the source deterministically between samples, then close it before lsof.
 cat > "$HOME/.local/bin/sleep" <<'WRAPPER'
 #!/bin/sh
@@ -123,13 +149,27 @@ count_files 5
 [[ $(cat "$cloud/writing.md") == firstsecond ]]
 if command -v lsof >/dev/null 2>&1; then
   exec 8>> "$cloud/writing.md"
-  "$icloud" 8>&-
+  PATH=/usr/bin:/bin "$pull" 8>&-
   printf third >&8
   exec 8>&-
   count_files 5
   [[ $(cat "$cloud/writing.md") == firstsecondthird ]]
-  echo 'PASS open writer preserved'
+  echo 'PASS minimal PATH open writer preserved'
 fi
+grep -q '^export PATH=.*:/usr/sbin:' "$root/local/run_transcribe.sh"
+# Hide both lookup mechanisms in an isolated copy, including absolute paths.
+mkdir "$tmp/no-lsof"
+cp "$pull" "$tmp/no-lsof/"
+sed -e 's/command -v lsof/command -v nonexistent-lsof/' \
+    -e "s|/usr/sbin/lsof /usr/bin/lsof|$tmp/no-lsof/lsof|" \
+    "$icloud" > "$tmp/no-lsof/pull_icloud.sh"
+chmod +x "$tmp/no-lsof/pull_icloud.sh"
+cp "$cloud/writing.md" "$tmp/writing"
+PATH=/usr/bin:/bin "$tmp/no-lsof/pull.sh" 2>"$tmp/error"
+grep -q 'lsof unavailable' "$tmp/error"
+cmp "$tmp/writing" "$cloud/writing.md"
+count_files 5
+echo 'PASS missing lsof preserves source and dispatcher PATH includes /usr/sbin'
 rm "$cloud/writing.md"
 echo 'PASS modification during settle window preserved'
 
@@ -245,7 +285,7 @@ cat > "$HOME/.local/bin/gpg" <<'WRAPPER'
 #!/bin/sh
 set -eu
 for input do
-  if [ "$input" = --list-keys ] || [ "$input" = --list-secret-keys ]; then
+  if [ "${input##*/}" = probe.gpg ] || [ "$input" = --list-keys ] || [ "$input" = --list-secret-keys ]; then
     [ -f "$REPLACE_SRC" ]
     exec "$REAL_GPG" "$@"
   fi

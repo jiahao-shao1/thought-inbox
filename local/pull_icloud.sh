@@ -75,9 +75,15 @@ file_state() {
 }
 unchanged() {
   [ -f "$1" ] && [ ! -L "$1" ] || return 1
-  if command -v lsof >/dev/null 2>&1 &&
-      lsof -nP -Fa -- "$1" 2>/dev/null | grep -Eq '^a[wu]$'; then
-    return 1
+  if [ -n "$LSOF" ]; then
+    # Exit 1 with no diagnostics means no matching open descriptors.
+    rc=0
+    "$LSOF" -nP -Fa -- "$1" > "$WORK/open" 2> "$WORK/lsof.err" || rc=$?
+    if [ "$rc" -gt 1 ] || [ -s "$WORK/lsof.err" ]; then
+      echo "Cannot inspect open writers for $1, skipping" >&2
+      return 1
+    fi
+    if grep -Eq '^a[wu]$' "$WORK/open"; then return 1; fi
   fi
   [ "$(file_state "$1")" = "$2" ]
 }
@@ -87,6 +93,17 @@ case "$VJ_ICLOUD_SETTLE_S" in
 esac
 VJ_GPG_HOME="${VJ_GPG_HOME:-$HOME/.thought-inbox/gnupg}"
 VJ_ICLOUD_DELETE_AFTER_ENCRYPT="${VJ_ICLOUD_DELETE_AFTER_ENCRYPT:-1}"
+LSOF=$(command -v lsof || :)
+if [ -z "$LSOF" ]; then
+  for candidate in /usr/sbin/lsof /usr/bin/lsof; do
+    if [ -x "$candidate" ]; then LSOF=$candidate; break; fi
+  done
+fi
+if [ -z "$LSOF" ] && [ "$VJ_ICLOUD_DELETE_AFTER_ENCRYPT" = 1 ] &&
+    [ "${VJ_ICLOUD_ALLOW_UNVERIFIED_DELETE:-0}" != 1 ]; then
+  echo "lsof unavailable, skipping iCloud pull to preserve originals" >&2
+  exit 0
+fi
 VJ_ICLOUD_MIN_AGE_S="${VJ_ICLOUD_MIN_AGE_S:-5}"
 case "$VJ_ICLOUD_MIN_AGE_S" in
   ''|*[!0-9]*)
@@ -109,9 +126,22 @@ if [ -n "$suffix" ]; then
       exit 1
     }
   else
-    if ! gpg --batch --homedir "$VJ_GPG_HOME" --with-colons --list-secret-keys -- "$VJ_GPG_RECIPIENT" > "$WORK/keys" ||
-        ! awk -F: '($1=="sec" || $1=="ssb") && $12 ~ /e/ && $15 != "#" {found=1} END {exit !found}' "$WORK/keys"; then
-      echo "Missing encryption secret key for VJ_GPG_RECIPIENT in $VJ_GPG_HOME (split-key setups only: VJ_ALLOW_PUBKEY_ONLY=1)" >&2
+    # Let GPG choose the encryption subkey. An older secret subkey may
+    # still be present after rotation. List recipients without decrypting.
+    if ! printf probe | gpg --batch --yes --quiet --auto-key-locate local --trust-model always --homedir "$VJ_GPG_HOME" \
+          --recipient "$VJ_GPG_RECIPIENT" --output "$WORK/probe.gpg" --encrypt ||
+        ! gpg --batch --quiet --homedir "$VJ_GPG_HOME" --status-fd 1 --list-only \
+          --decrypt "$WORK/probe.gpg" > "$WORK/status" ||
+        ! gpg --batch --homedir "$VJ_GPG_HOME" --with-colons --keyid-format long \
+          --list-secret-keys -- "$VJ_GPG_RECIPIENT" > "$WORK/keys" ||
+        ! awk 'FILENAME == ARGV[1] {
+            split($0, k, ":")
+            if ((k[1]=="sec" || k[1]=="ssb") && k[12] ~ /e/ && k[15] != "#") secret[k[5]]=1
+            next
+          }
+          $1=="[GNUPG:]" && $2=="ENC_TO" {seen=1; if (!secret[$3]) missing=1}
+          END {exit (!seen || missing)}' "$WORK/keys" "$WORK/status"; then
+      echo "Missing encryption secret key for the selected VJ_GPG_RECIPIENT key in $VJ_GPG_HOME (split-key setups only: VJ_ALLOW_PUBKEY_ONLY=1)" >&2
       exit 1
     fi
   fi
@@ -196,7 +226,7 @@ for src in "$VJ_ICLOUD_DIR"/.[!.]* "$VJ_ICLOUD_DIR"/*; do
   fi
   payload="$WORK/payload$suffix"
   if [ -n "$suffix" ]; then
-    gpg --batch --yes --quiet --trust-model always --homedir "$VJ_GPG_HOME" \
+    gpg --batch --yes --quiet --auto-key-locate local --trust-model always --homedir "$VJ_GPG_HOME" \
       --recipient "$VJ_GPG_RECIPIENT" --output "$payload" --encrypt "$input" &
     GPG_PID=$!
     wait "$GPG_PID" || exit 1

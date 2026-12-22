@@ -21,7 +21,7 @@ export VJ_DATA VJ_GPG_HOME VJ_GPG_RECIPIENT VJ_DEVICE VJ_SYNC_DIR VJ_BACKEND \
        VJ_MLX_MODEL VJ_MLX_LANGUAGE VJ_MLX_MAX_TOKENS VJ_MLX_HOTWORDS \
        VJ_OPENAI_BASE_URL VJ_OPENAI_API_KEY VJ_OPENAI_MODEL VJ_OPENAI_TIMEOUT \
        VJ_DIARIZE VJ_DIARIZE_MIN_S VJ_SPK_THRESHOLD VJ_CLUSTER_THRESHOLD
-export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 PASS_FILE=""
 SHRED_PASS=0
