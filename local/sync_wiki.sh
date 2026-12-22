@@ -18,8 +18,10 @@ mkdir -p "$VJ_SYNC_DIR/journal" "$VJ_SYNC_DIR/reports"
 chmod 700 "$VJ_SYNC_DIR" "$VJ_SYNC_DIR/journal" "$VJ_SYNC_DIR/reports"
 
 if [ -d "$VJ_DATA/journal" ]; then
-  rsync -a --chmod=D700,F600 "$VJ_DATA/journal/" "$VJ_SYNC_DIR/journal/"
+  rsync -a "$VJ_DATA/journal/" "$VJ_SYNC_DIR/journal/"
 fi
 if [ -d "$VJ_DATA/reports" ]; then
-  rsync -a --chmod=D700,F600 "$VJ_DATA/reports/" "$VJ_SYNC_DIR/reports/"
+  rsync -a "$VJ_DATA/reports/" "$VJ_SYNC_DIR/reports/"
 fi
+find "$VJ_SYNC_DIR" -type d -exec chmod 700 {} +
+find "$VJ_SYNC_DIR" -type f -exec chmod 600 {} +
