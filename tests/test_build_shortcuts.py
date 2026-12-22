@@ -37,7 +37,7 @@ def token(field):
 
 
 class ShortcutTests(unittest.TestCase):
-    def build(self, *args, invalid=False):
+    def build(self, *args, invalid=None):
         with tempfile.TemporaryDirectory() as tmp:
             result = subprocess.run(
                 [sys.executable, SCRIPT, "--unsigned-only", "--out-dir", tmp, *args],
@@ -46,7 +46,7 @@ class ShortcutTests(unittest.TestCase):
             files = list(Path(tmp).iterdir())
             if invalid:
                 self.assertEqual(result.returncode, 2)
-                self.assertIn("--port", result.stderr)
+                self.assertIn(invalid, result.stderr)
                 self.assertFalse(files)
                 return
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -66,12 +66,18 @@ class ShortcutTests(unittest.TestCase):
             actions = workflow["WFWorkflowActions"]
             ssh, = [a[PARAM] for a in actions if a[ACTION] == SSH]
             self.assertEqual([ssh[k] for k in SSH_KEYS], fields)
+            self.assertEqual(ssh["WFSSHAuthenticationType"], "SSH Key")
+            self.assertEqual(ssh["WFSSHScript"]["WFSerializationType"], "WFTextTokenString")
+            self.assertEqual(ssh["WFInput"]["WFSerializationType"], "WFTextTokenAttachment")
+            self.assertEqual(set(ssh), {*SSH_KEYS, "UUID", "WFInput", "WFSSHScript",
+                                        "WFSSHAuthenticationType"})
             questions = workflow["WFWorkflowImportQuestions"]
             self.assertEqual([q["ParameterKey"] for q in questions],
                              prompts + (FOLDERS if name == "NotesSync" else []))
             for q in questions:
                 if q["ParameterKey"] in SSH_KEYS:
                     self.assertIs(actions[q["ActionIndex"]][PARAM], ssh)
+                    self.assertEqual(q["DefaultValue"], ssh[q["ParameterKey"]])
 
     def test_default_templates(self):
         workflows = self.build()
@@ -82,6 +88,7 @@ class ShortcutTests(unittest.TestCase):
         workflows = self.build("--mode", "vps", "--host", "203.0.113.10",
                                "--port", "2222", "--user", "alice")
         self.check_vps(workflows, ["203.0.113.10", "2222", "alice"], [])
+        self.check_vps(self.build("--host", "[::1]"), ["[::1]", "22", "vj"], SSH_KEYS[1:])
 
     def test_partial_and_explicit_defaults(self):
         self.check_vps(self.build("--host", "example.org"), ["example.org", "22", "vj"], SSH_KEYS[1:])
@@ -92,7 +99,23 @@ class ShortcutTests(unittest.TestCase):
     def test_invalid_ports(self):
         for port in ("-1", "0", "65536", "99999", "2.5", "abc"):
             with self.subTest(port=port):
-                self.build("--port", port, invalid=True)
+                self.build("--port", port, invalid="--port")
+
+    def test_valid_hosts(self):
+        for host in ("203.0.113.10", "2001:db8::1", "[2001:db8::1]", "my-vps.example.com",
+                     "localhost", "mybox", "a" * 63, ("a" * 63 + ".") * 3 + "b" * 61):
+            with self.subTest(host=host):
+                self.check_vps(self.build("--host", host), [host, "22", "vj"], SSH_KEYS[1:])
+
+    def test_invalid_host_cannot_suppress_import_question(self):
+        for host in ("", " ", "   ", "127.0.0.1\n", "ssh://example.com", "/example.org",
+                     "user@example.com", "example.org:22", "?host", "#host", "[]", "[::1]:22",
+                     "[fe80::1%bad scope]", "[fe80::1%en0]", "fe80::1%en0", "bad%zz",
+                     "..", ".example.com", "example.com.", "bad..host", "bad_host", "bad-",
+                     "x.-bad", "[203.0.113.10]", "2001:::1", "[2001:::1]", "a" * 64,
+                     ("a" * 63 + ".") * 3 + "b" * 62):
+            with self.subTest(host=host):
+                self.build("--mode", "all", "--host", host, invalid="--host")
 
     def test_all_graphs(self):
         workflows = self.build("--mode", "all")

@@ -58,9 +58,11 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import os
 import pathlib
 import plistlib
+import re
 import secrets
 import shutil
 import stat
@@ -289,7 +291,7 @@ def make_ssh_import_questions(actions: list[dict[str, Any]]) -> list[dict[str, A
             "Category": "Parameter",
             "DefaultValue": "",
             "ParameterKey": "WFSSHHost",
-            "Text": "Relay VPS host or IP address (e.g. 203.0.113.10)",
+            "Text": "Required: enter the VPS hostname or IP only (no ssh://, user or port).",
         },
         {
             "ActionIndex": ssh_idx,
@@ -1407,6 +1409,31 @@ def sign_shortcut(unsigned_path: pathlib.Path, mode: str) -> bytes:
     return payload
 
 
+def ssh_host(value: str) -> str:
+    # Supplying --host removes the import question. ActionKit builds ssh://<host>
+    # for its permission check, so an empty value fails before connecting.
+    # ipaddress accepts scoped IPv6 literals, but SSH hosts must omit zone IDs.
+    if "%" in value:
+        raise argparse.ArgumentTypeError("SSH host cannot contain % or an IPv6 zone ID")
+
+    bracketed = value.startswith("[") and value.endswith("]")
+    try:
+        address = ipaddress.ip_address(value[1:-1] if bracketed else value)
+    except ValueError:
+        if 1 <= len(value) <= 253 and all(
+            re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+            for label in value.split(".")
+        ):
+            return value
+    else:
+        if not bracketed or address.version == 6:
+            return value
+
+    raise argparse.ArgumentTypeError(
+        "Enter a hostname, IPv4 address or IPv6 address without a user or port"
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Build (and sign on macOS) Apple Shortcuts for thought-inbox."
@@ -1430,7 +1457,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Signing mode passed to `shortcuts sign` (default: anyone).",
     )
     parser.add_argument("--mode", choices=("vps", "icloud", "all"), default="vps")
-    parser.add_argument("--host", help="Pre-fill VPS SSH host")
+    parser.add_argument("--host", type=ssh_host, help="Pre-fill VPS SSH host")
     parser.add_argument("--port", type=int, help="Pre-fill VPS SSH port")
     parser.add_argument("--user", help="Pre-fill VPS SSH username")
     args = parser.parse_args(argv)
