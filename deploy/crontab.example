@@ -1,5 +1,5 @@
 # Install with `crontab -e` on your local workstation.
-# Runs ciphertext-only pull every 5 minutes (flock prevents overlapping runs;
+# Runs ciphertext-only pull every 5 minutes (a shared PID lock directory prevents overlap;
 # never decrypts or runs GPU transcription in the background).
 
 */5 * * * * /path/to/thought-inbox/local/pull.sh >> $HOME/.thought-inbox/pull.log 2>&1

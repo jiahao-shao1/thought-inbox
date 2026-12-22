@@ -5,6 +5,7 @@
 set -eu
 ENV_FILE="${VJ_ENV_FILE:-$HOME/.thought-inbox/env}"
 if [ -f "$ENV_FILE" ]; then
+  # shellcheck disable=SC1090
   set -a; . "$ENV_FILE"; set +a
 fi
 
@@ -14,14 +15,21 @@ if [ -z "${VJ_SYNC_DIR:-}" ]; then
   exit 0
 fi
 
-mkdir -p "$VJ_SYNC_DIR/journal" "$VJ_SYNC_DIR/reports"
-chmod 700 "$VJ_SYNC_DIR" "$VJ_SYNC_DIR/journal" "$VJ_SYNC_DIR/reports"
-
-if [ -d "$VJ_DATA/journal" ]; then
-  rsync -a "$VJ_DATA/journal/" "$VJ_SYNC_DIR/journal/"
+umask 077
+set -- -rt
+if [ -n "${VJ_GPG_RECIPIENT:-}" ] || [ "${VJ_ALLOW_PLAINTEXT:-0}" != 1 ]; then
+  set -- "$@" --include='*/' --include='*.gpg' --exclude='*'
 fi
-if [ -d "$VJ_DATA/reports" ]; then
-  rsync -a "$VJ_DATA/reports/" "$VJ_SYNC_DIR/reports/"
-fi
-find "$VJ_SYNC_DIR" -type d -exec chmod 700 {} +
-find "$VJ_SYNC_DIR" -type f -exec chmod 600 {} +
+for subdir in journal reports; do
+  src="$VJ_DATA/$subdir"
+  dst="$VJ_SYNC_DIR/$subdir"
+  [ -d "$src" ] || continue
+  if [ -L "$dst" ]; then
+    echo "Refusing to sync into a symlink" >&2
+    exit 1
+  fi
+  mkdir -p "$dst"
+  rsync "$@" "$src/" "$dst/"
+  find "$dst" -type d -exec chmod 700 {} +
+  find "$dst" -type f -exec chmod 600 {} +
+done

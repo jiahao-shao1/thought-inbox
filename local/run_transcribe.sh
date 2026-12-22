@@ -14,6 +14,7 @@ set -euo pipefail
 
 ENV_FILE="${VJ_ENV_FILE:-$HOME/.thought-inbox/env}"
 if [ -f "$ENV_FILE" ]; then
+  # shellcheck disable=SC1090
   set -a; . "$ENV_FILE"; set +a
 fi
 export VJ_DATA VJ_GPG_HOME VJ_GPG_RECIPIENT VJ_DEVICE VJ_SYNC_DIR VJ_BACKEND \
@@ -22,7 +23,6 @@ export VJ_DATA VJ_GPG_HOME VJ_GPG_RECIPIENT VJ_DEVICE VJ_SYNC_DIR VJ_BACKEND \
        VJ_DIARIZE VJ_DIARIZE_MIN_S VJ_SPK_THRESHOLD VJ_CLUSTER_THRESHOLD
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 
-HERE="$(cd "$(dirname "$0")" && pwd)"
 PASS_FILE=""
 SHRED_PASS=0
 PULL_FIRST=0
@@ -58,19 +58,49 @@ cleanup() {
   if [ -n "${VJ_GPG_HOME:-}" ] && command -v gpgconf >/dev/null 2>&1; then
     gpgconf --homedir "$VJ_GPG_HOME" --reload gpg-agent 2>/dev/null || true
   fi
-  if [ "$SHRED_PASS" -eq 1 ] && [ -n "$PASS_FILE" ] && [ -f "$PASS_FILE" ]; then
-    shred -u "$PASS_FILE" 2>/dev/null || rm -f "$PASS_FILE"
+  if [ "$SHRED_PASS" -eq 1 ] && [ -n "$PASS_FILE" ]; then
+    # FD 9 pins the original inode even if the name is removed and reused.
+    python3 - "$PASS_FILE" <<'PYTHON'
+import os
+import stat
+import sys
+
+path = sys.argv[1]
+original = os.fstat(9)
+def verify(current):
+    if not (stat.S_ISREG(current.st_mode) and current.st_nlink == 1
+            and os.path.samestat(original, current)):
+        sys.exit("Refusing to shred a replaced or linked passphrase file")
+
+verify(os.lstat(path))
+with os.fdopen(os.open(path, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "wb") as out:
+    verify(os.fstat(out.fileno()))
+    remaining = original.st_size
+    while remaining:
+        remaining -= out.write(os.urandom(min(remaining, 65536)))
+    out.flush()
+    os.fsync(out.fileno())
+verify(os.lstat(path))
+os.unlink(path)
+PYTHON
   fi
 }
-trap cleanup EXIT
 
 if [ -n "$PASS_FILE" ]; then
-  if [ ! -r "$PASS_FILE" ]; then
-    echo "passphrase file not readable: $PASS_FILE" >&2
+  if [ ! -f "$PASS_FILE" ] || [ -L "$PASS_FILE" ] || [ ! -r "$PASS_FILE" ]; then
+    echo "Expected a readable regular passphrase file" >&2
     exit 1
+  fi
+  # A sentinel preserves trailing newlines through command substitution.
+  PASS_FILE="$(python3 -c 'import os, sys; sys.stdout.write(os.path.realpath(sys.argv[1]) + ".")' "$PASS_FILE")"
+  PASS_FILE=${PASS_FILE%.}
+  if [ "$SHRED_PASS" -eq 1 ]; then
+    exec 9< "$PASS_FILE"
   fi
   export VJ_GPG_PASSPHRASE_FILE="$PASS_FILE"
 fi
+trap cleanup EXIT
+HERE="$(cd "$(dirname "$0")" && pwd)"
 
 if [ "$PULL_FIRST" -eq 1 ]; then
   "$HERE/pull.sh"

@@ -1,4 +1,4 @@
-"""Optional at-rest public-key encryption with GnuPG.
+"""Default at-rest public-key encryption with GnuPG.
 
 Set VJ_GPG_RECIPIENT (key ID / fingerprint) to enable encryption, and VJ_GPG_HOME
 if the keyring lives in a dedicated directory.
@@ -13,7 +13,11 @@ from pathlib import Path
 
 
 def enabled() -> bool:
-    return bool(os.environ.get("VJ_GPG_RECIPIENT"))
+    if os.environ.get("VJ_GPG_RECIPIENT", "").strip():
+        return True
+    if os.environ.get("VJ_ALLOW_PLAINTEXT") == "1":
+        return False
+    raise RuntimeError("Set VJ_GPG_RECIPIENT or explicitly opt into VJ_ALLOW_PLAINTEXT=1")
 
 
 def _gpg(*args: str, for_decrypt: bool = False) -> list[str]:
@@ -50,6 +54,8 @@ def decrypt_file(src: Path, dst: Path):
 
 
 def write_atomic(path: Path, data: bytes):
+    if enabled() and path.suffix != ".gpg":
+        raise ValueError("Encrypted output requires a .gpg destination")
     tmp = path.with_name("." + path.name + ".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "wb") as f:

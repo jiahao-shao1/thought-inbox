@@ -9,6 +9,7 @@ export HOME="$tmp" GNUPGHOME="$tmp/keys" TZ=UTC0
 export VJ_ENV_FILE="$tmp/env" VJ_DATA="$tmp/data" VJ_GPG_HOME="$GNUPGHOME"
 export VJ_ICLOUD_DIR="$tmp/mock Cloud" VJ_TRANSPORT=icloud
 export VJ_ALLOW_PLAINTEXT=0 VJ_ICLOUD_DELETE_AFTER_ENCRYPT=1 VJ_ICLOUD_MIN_AGE_S=0
+export VJ_ICLOUD_SETTLE_S=0 VJ_ALLOW_PUBKEY_ONLY=0
 unset VJ_PUBKEY VJ_GPG_RECIPIENT
 trap 'gpgconf --kill gpg-agent || true; rm -rf "$tmp"' EXIT
 trap 'echo "FAIL line $LINENO" >&2' ERR
@@ -94,6 +95,45 @@ expect_failure() {
   if "$@" 2>"$tmp/error"; then exit 1; else [[ $? == 1 ]]; fi
   grep -Fq "$expected" "$tmp/error"
 }
+mkdir -m 700 "$tmp/public"
+gpg --homedir "$tmp/public" --batch --quiet --import "$tmp/public.gpg"
+expected='Missing encryption secret key'
+VJ_GPG_HOME="$tmp/public" expect_failure "$icloud"
+count_files 5
+cmp "$tmp/text" "$cloud/20261222T160000.txt"
+VJ_GPG_HOME="$tmp/public" VJ_ALLOW_PUBKEY_ONLY=1 "$icloud"
+[[ ! -e "$cloud/20261222T160000.txt" ]]
+check_payload text "$inbox"/20261222T160000*.txt.gpg
+rm "$inbox"/20261222T160000*.txt.gpg
+gpgconf --homedir "$tmp/public" --kill gpg-agent
+echo 'PASS public-only keyring refused by default and explicit opt-out decrypts'
+
+# Modify the source deterministically between samples, then close it before lsof.
+cat > "$HOME/.local/bin/sleep" <<'WRAPPER'
+#!/bin/sh
+[ "$1" = 1 ] || exit 2
+printf 'second' >> "$VJ_ICLOUD_DIR/writing.md"
+exec /bin/sleep "$1"
+WRAPPER
+chmod +x "$HOME/.local/bin/sleep"
+printf first > "$cloud/writing.md"
+VJ_ICLOUD_SETTLE_S=1 "$icloud"
+rm "$HOME/.local/bin/sleep"
+count_files 5
+[[ $(cat "$cloud/writing.md") == firstsecond ]]
+if command -v lsof >/dev/null 2>&1; then
+  exec 8>> "$cloud/writing.md"
+  "$icloud" 8>&-
+  printf third >&8
+  exec 8>&-
+  count_files 5
+  [[ $(cat "$cloud/writing.md") == firstsecondthird ]]
+  echo 'PASS open writer preserved'
+fi
+rm "$cloud/writing.md"
+echo 'PASS modification during settle window preserved'
+
+cp "$tmp/text" "$cloud/20261222T160000.txt"
 expected=VJ_GPG_RECIPIENT
 VJ_GPG_RECIPIENT='' VJ_PUBKEY="$tmp/public.gpg" expect_failure "$icloud"
 count_files 5
@@ -205,7 +245,7 @@ cat > "$HOME/.local/bin/gpg" <<'WRAPPER'
 #!/bin/sh
 set -eu
 for input do
-  if [ "$input" = --list-keys ]; then
+  if [ "$input" = --list-keys ] || [ "$input" = --list-secret-keys ]; then
     [ -f "$REPLACE_SRC" ]
     exec "$REAL_GPG" "$@"
   fi

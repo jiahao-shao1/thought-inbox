@@ -6,6 +6,10 @@ venv/
 
 # Secrets, keys, and local runtime state
 .env
+.env.local
+id_ed25519*
+id_rsa*
+!*.pub
 env
 *.gpg
 *.asc
@@ -26,6 +30,11 @@ authorized_keys
 *.flac
 thought-inbox-data/
 voiceprints/
+
+# Personalized Shortcuts (keep distributable templates)
+*.shortcut
+!ios/dist/*.shortcut
+!ios/dist/icloud/*.shortcut
 
 # OS
 .DS_Store

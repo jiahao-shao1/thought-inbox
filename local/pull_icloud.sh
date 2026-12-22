@@ -22,6 +22,16 @@ WORK=
 CLAIMED=
 CLAIMED_ORIG=
 GPG_PID=
+restore_claim() {
+  if [ -n "$CLAIMED" ] && [ -e "$CLAIMED" ] && [ -n "$CLAIMED_ORIG" ]; then
+    if [ ! -e "$CLAIMED_ORIG" ] && [ ! -L "$CLAIMED_ORIG" ]; then
+      mv -n "$CLAIMED" "$CLAIMED_ORIG" || :
+    fi
+    if [ -e "$CLAIMED" ]; then echo "Unpublished source retained at $CLAIMED" >&2; fi
+  fi
+  CLAIMED=
+  CLAIMED_ORIG=
+}
 # Invoked indirectly by the EXIT trap.
 # shellcheck disable=SC2329
 cleanup() {
@@ -29,12 +39,7 @@ cleanup() {
     kill "$GPG_PID" 2>/dev/null || :
     wait "$GPG_PID" 2>/dev/null || :
   fi
-  if [ -n "$CLAIMED" ] && [ -e "$CLAIMED" ] && [ -n "$CLAIMED_ORIG" ]; then
-    if [ ! -e "$CLAIMED_ORIG" ] && [ ! -L "$CLAIMED_ORIG" ]; then
-      mv -n "$CLAIMED" "$CLAIMED_ORIG" || :
-    fi
-    if [ -e "$CLAIMED" ]; then echo "Unpublished source retained at $CLAIMED" >&2; fi
-  fi
+  restore_claim
   if [ -n "$WORK" ]; then rm -rf "$WORK"; fi
   if [ ! -L "$LOCKDIR" ] && [ ! -L "$LOCKDIR/pid" ] &&
       [ "$(cat "$LOCKDIR/pid" 2>/dev/null)" = "$$" ]; then
@@ -61,6 +66,25 @@ if stat -c '%Y' "$INBOX" >/dev/null 2>&1; then STAT_FLAVOR=gnu; else STAT_FLAVOR
 file_mtime() {
   if [ "$STAT_FLAVOR" = gnu ]; then stat -c '%Y' "$1"; else stat -f '%m' "$1"; fi
 }
+file_state() {
+  if [ "$STAT_FLAVOR" = gnu ]; then
+    stat -c '%s:%i:%y' "$1"
+  else
+    stat -f '%z:%i:%.9Fm' "$1"
+  fi
+}
+unchanged() {
+  [ -f "$1" ] && [ ! -L "$1" ] || return 1
+  if command -v lsof >/dev/null 2>&1 &&
+      lsof -nP -Fa -- "$1" 2>/dev/null | grep -Eq '^a[wu]$'; then
+    return 1
+  fi
+  [ "$(file_state "$1")" = "$2" ]
+}
+VJ_ICLOUD_SETTLE_S=${VJ_ICLOUD_SETTLE_S:-2}
+case "$VJ_ICLOUD_SETTLE_S" in
+  *[!0-9]*) echo "Invalid VJ_ICLOUD_SETTLE_S: $VJ_ICLOUD_SETTLE_S" >&2; exit 1 ;;
+esac
 VJ_GPG_HOME="${VJ_GPG_HOME:-$HOME/.thought-inbox/gnupg}"
 VJ_ICLOUD_DELETE_AFTER_ENCRYPT="${VJ_ICLOUD_DELETE_AFTER_ENCRYPT:-1}"
 VJ_ICLOUD_MIN_AGE_S="${VJ_ICLOUD_MIN_AGE_S:-5}"
@@ -79,11 +103,17 @@ fi
 WORK=$(mktemp -d "$INBOX/.icloud-pull.XXXXXX")
 if [ -n "$suffix" ]; then
   mkdir -p "$VJ_GPG_HOME"
-  if [ "$VJ_ICLOUD_DELETE_AFTER_ENCRYPT" = 1 ]; then
-    gpg --batch --homedir "$VJ_GPG_HOME" --list-keys "$VJ_GPG_RECIPIENT" >/dev/null 2>&1 || {
+  if [ "${VJ_ALLOW_PUBKEY_ONLY:-0}" = 1 ]; then
+    gpg --batch --homedir "$VJ_GPG_HOME" --list-keys -- "$VJ_GPG_RECIPIENT" >/dev/null 2>&1 || {
       echo "Unknown VJ_GPG_RECIPIENT" >&2
       exit 1
     }
+  else
+    if ! gpg --batch --homedir "$VJ_GPG_HOME" --with-colons --list-secret-keys -- "$VJ_GPG_RECIPIENT" > "$WORK/keys" ||
+        ! awk -F: '($1=="sec" || $1=="ssb") && $12 ~ /e/ && $15 != "#" {found=1} END {exit !found}' "$WORK/keys"; then
+      echo "Missing encryption secret key for VJ_GPG_RECIPIENT in $VJ_GPG_HOME (split-key setups only: VJ_ALLOW_PUBKEY_ONLY=1)" >&2
+      exit 1
+    fi
   fi
 fi
 
@@ -128,7 +158,8 @@ for src in "$VJ_ICLOUD_DIR"/.[!.]* "$VJ_ICLOUD_DIR"/*; do
     *) continue ;;
   esac
   orig_name=${src##*/}
-  bytes=$(wc -c < "$src")
+  state=$(file_state "$src") || continue
+  bytes=${state%%:*}
   [ "$bytes" -ge "$minimum" ] || continue
   if [ "$VJ_ICLOUD_MIN_AGE_S" -gt 0 ]; then
     mtime=$(file_mtime "$src")
@@ -148,6 +179,8 @@ for src in "$VJ_ICLOUD_DIR"/.[!.]* "$VJ_ICLOUD_DIR"/*; do
     if [ -e "$claimed" ] || [ -L "$claimed" ]; then continue; fi
     [ -e "$dest" ] || [ -L "$dest" ] || break
   done
+  sleep "$VJ_ICLOUD_SETTLE_S"
+  unchanged "$src" "$state" || continue
   input=$src
   if [ "$VJ_ICLOUD_DELETE_AFTER_ENCRYPT" = 1 ]; then
     CLAIMED_ORIG="$VJ_ICLOUD_DIR/$orig_name"
@@ -172,6 +205,12 @@ for src in "$VJ_ICLOUD_DIR"/.[!.]* "$VJ_ICLOUD_DIR"/*; do
     cp "$input" "$payload"
   fi
   [ -s "$payload" ] || exit 1
+  # A writer may have reopened the source during encryption.
+  if ! unchanged "$input" "$state"; then
+    rm -f "$payload"
+    restore_claim
+    continue
+  fi
   mv "$payload" "$dest"
   CLAIMED_ORIG=
   if [ -n "$CLAIMED" ]; then

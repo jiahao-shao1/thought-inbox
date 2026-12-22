@@ -220,12 +220,15 @@ def _resolve_openai_transcriptions_url(base_url: str) -> str:
         _ = parsed.port
     except ValueError:
         raise ValueError("Invalid VJ_OPENAI_BASE_URL (malformed URL)") from None
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise ValueError("Invalid VJ_OPENAI_BASE_URL (must be http or https with host)")
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise ValueError("VJ_OPENAI_BASE_URL must not contain embedded userinfo credentials")
     if parsed.query or parsed.fragment:
         raise ValueError("VJ_OPENAI_BASE_URL must not contain query or fragment")
+    if (parsed.scheme == "http" and parsed.hostname not in {"localhost", "127.0.0.1", "::1"}
+            and os.environ.get("VJ_ALLOW_INSECURE_HTTP") != "1"):
+        raise ValueError("Remote VJ_OPENAI_BASE_URL requires HTTPS unless VJ_ALLOW_INSECURE_HTTP=1")
     path = parsed.path.rstrip("/")
     if path.endswith("/audio/transcriptions"):
         final_path = path
@@ -755,7 +758,7 @@ def _merge_day_entries(day_path: Path, day_key: str, new_entries: list[tuple[dat
         vjcrypt.write_atomic(day_path, content.encode())
 
 
-def retranscribe_archive(root: Path, cfg: BackendConfig):
+def retranscribe_archive(root: Path, cfg: BackendConfig, *, allow_partial=False):
     """Back up journal/, re-process every file in archive/, and rebuild daily journals."""
     arch_root = root / "archive"
     files = sorted(
@@ -767,13 +770,6 @@ def retranscribe_archive(root: Path, cfg: BackendConfig):
         return
 
     journal_dir = root / "journal"
-    if journal_dir.exists():
-        stamp = datetime.now().strftime("%Y%m%dT%H%M%S")
-        backup_dir = root / f"journal.bak-{stamp}"
-        shutil.copytree(journal_dir, backup_dir)
-        os.chmod(backup_dir, 0o700)
-        print(f"backed up existing journal/ -> {backup_dir}")
-
     has_audio = any(payload_ext(f) in AUDIO_EXT for f in files)
     asr_model, spk_model, vp_db = load_models(cfg) if has_audio else (None, None, {})
     by_day: dict[str, list[tuple[datetime, str]]] = defaultdict(list)
@@ -809,12 +805,12 @@ def retranscribe_archive(root: Path, cfg: BackendConfig):
             flush=True,
         )
 
-    if ok == 0 and failed > 0:
+    if failed and (not allow_partial or not ok):
         print(
-            f"ABORT: all {failed} archived files failed; keeping existing journal/ untouched",
+            f"ABORT: {failed} archived files failed; keeping existing journal/ untouched",
             file=sys.stderr,
         )
-        return
+        return 1
 
     new_journal = root / "journal.new"
     if new_journal.exists():
@@ -833,10 +829,23 @@ def retranscribe_archive(root: Path, cfg: BackendConfig):
             dest = year_dir / f"{day_key}.md"
             vjcrypt.write_atomic(dest, content.encode())
 
+    # Rename the original in place so legacy plaintext is never copied.
+    backup_dir = None
     if journal_dir.exists():
-        shutil.rmtree(journal_dir)
-    new_journal.rename(journal_dir)
+        stamp = datetime.now().strftime("%Y%m%dT%H%M%S%f")
+        backup_dir = root / f"journal.bak-{stamp}"
+        os.chmod(journal_dir, 0o700)
+        journal_dir.rename(backup_dir)
+    try:
+        new_journal.rename(journal_dir)
+    except OSError:
+        if backup_dir:
+            backup_dir.rename(journal_dir)
+        raise
+    if backup_dir:
+        print(f"backed up existing journal/ -> {backup_dir}")
     print(f"DONE: ok={ok}/{len(files)}, failed={failed}, multi_speaker={multi}, days={len(by_day)}")
+    return int(failed > 0)
 
 
 def fill_missing_archive(root: Path, cfg: BackendConfig):
@@ -900,6 +909,7 @@ def fill_missing_archive(root: Path, cfg: BackendConfig):
         _merge_day_entries(day_path, day_key, items)
 
     print(f"FILL DONE: ok={ok}/{len(missing)}, failed={failed}, multi_speaker={multi}, updated_days={len(by_day)}")
+    return int(failed > 0)
 
 
 def main():
@@ -922,11 +932,19 @@ def main():
                    help="Model name sent to POST /v1/audio/transcriptions")
     p.add_argument("--diarize", choices=["auto", "always", "off"], default=DEFAULT_DIARIZE_MODE,
                    help="Speaker diarization mode: auto (>=VJ_DIARIZE_MIN_S), always, or off")
-    p.add_argument("--retranscribe-archive", action="store_true",
+    p.add_argument("--retranscribe-archive", "--rebuild", action="store_true",
                    help="Back up journal/ and re-process all files in archive/")
     p.add_argument("--fill-missing-archive", action="store_true",
                    help="Process only archived files missing from journal/ and merge")
+    p.add_argument("--allow-partial-rebuild", action="store_true",
+                   help="Replace the entire journal with successful entries even on failure")
     a = p.parse_args()
+    try:
+        vjcrypt.enabled()
+        if a.backend == "openai-api":
+            _resolve_openai_transcriptions_url(a.openai_base_url)
+    except (RuntimeError, ValueError) as exc:
+        p.error(str(exc))
 
     hotwords = [w.strip() for w in (a.mlx_hotwords or "").split(",") if w.strip()]
     cfg = BackendConfig(
@@ -954,11 +972,9 @@ def main():
         return
 
     if a.retranscribe_archive:
-        retranscribe_archive(root, cfg)
-        return
+        return retranscribe_archive(root, cfg, allow_partial=a.allow_partial_rebuild)
     if a.fill_missing_archive:
-        fill_missing_archive(root, cfg)
-        return
+        return fill_missing_archive(root, cfg)
 
     files = sorted(f for f in inbox.iterdir()
                    if f.is_file() and not f.name.startswith(".") and payload_ext(f) in SUPPORTED_EXT)
@@ -966,6 +982,7 @@ def main():
         return
     has_audio = any(payload_ext(f) in AUDIO_EXT for f in files)
     asr_model, spk_model, vp_db = load_models(cfg) if has_audio else (None, None, {})
+    failed = 0
     for f in files:
         try:
             if is_text_payload(f):
@@ -976,6 +993,7 @@ def main():
                 when = resolve_recorded_at(f, info["embedded_dt"])
             dest = archive(f, when, root)
         except Exception as e:
+            failed += 1
             if f.exists():
                 (root / "failed").mkdir(exist_ok=True)
                 f.rename(root / "failed" / f.name)
@@ -997,12 +1015,14 @@ def main():
                     f"speakers={info['speakers']} · turns={info['turns']} · {len(info['text'])} chars"
                 )
         except Exception as e:
+            failed += 1
             print(
                 f"JOURNAL WRITE FAILED for archived {dest.relative_to(root)}: {e} "
                 "(file safely archived; re-run with --fill-missing-archive to recover)",
                 file=sys.stderr,
             )
+    return int(failed > 0)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

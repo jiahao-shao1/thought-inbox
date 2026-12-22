@@ -38,7 +38,7 @@ flowchart LR
     A["iPhone Shortcuts<br/>Voice Capture / QuickNote / NotesSync"] -->|"SSH forced-command<br/>(offline fallback to Shortcuts/thought-inbox/)"| B["Relay VPS<br/>ssh-ingest.sh"]
     B -->|"Public-key GPG encrypt<br/>(VPS CANNOT decrypt)"| C["VPS inbox/<br/>*.m4a.gpg / *.md.gpg / *.txt.gpg"]
     C -->|"cron: local/pull.sh<br/>PID lockdir + rrsync (+ optional proxy)"| D["Local Workstation inbox/<br/>ciphertext only"]
-    D -->|"On-demand: run_transcribe.sh<br/>--passphrase-file (0-cache)"| E["local/process.py<br/>Audio -> MLX / OpenAI-API / FunASR / Whisper<br/>md/txt -> direct merge (no ASR)"]
+    D -->|"On-demand: run_transcribe.sh<br/>--passphrase-file (dedicated agent)"| E["local/process.py<br/>Audio -> MLX / OpenAI-API / FunASR / Whisper<br/>md/txt -> direct merge (no ASR)"]
     E -->|"Encrypted Markdown + Archive"| F["journal/YYYY/YYYY-MM-DD.md.gpg<br/>archive/YYYY/MM/*.gpg"]
     F -->|"sync_wiki.sh / weekly_digest.py"| G["AI Agent / LLM Wiki<br/>(Claude Code, Obsidian, etc.)"]
 ```
@@ -48,8 +48,8 @@ iPhone (Voice / QuickNote / Apple Notes) ──SSH──▶ Relay VPS (public ke
                                                       │
          Local Workstation ◀──rrsync──────────────────┘  pull.sh (cron, ciphertext-only, PID lockdir + optional proxy)
               │
-              ▼  run_transcribe.sh --passphrase-file <secret>  (on-demand, zero passphrase cache)
-         process.py ──┬── audio (.m4a/...) ─▶ Decrypt in 0700 tmpdir ─▶ MLX (Qwen3/MiMo) / OpenAI-API / FunASR / Whisper (+ lazy cam++ >=30s)
+              ▼  run_transcribe.sh --passphrase-file <secret>  (on-demand, agent TTL configured to 0)
+         process.py ──┬── audio (.m4a/...) ─▶ Decrypt in 0700 tmpdir ─▶ MLX (Qwen3/MiMo) / OpenAI-API / FunASR / Whisper (lazy CAM++ >=30s on MLX/API, upfront on FunASR)
                       └── text (.md/.txt)  ─▶ Decrypt & merge directly (skips ASR / GPU model loading)
               │
               ▼
@@ -66,8 +66,8 @@ iPhone (Voice / QuickNote / Apple Notes) ──SSH──▶ Relay VPS (public ke
   - **Apple Notes Sync**: Write freely offline in Apple Notes (e.g. on a flight) inside a dedicated `ThoughtInbox` folder, then sync every note with its original creation timestamp and auto-move it to `ThoughtInbox-Synced` so nothing uploads twice.
 - **Never loses a thought offline (save-first design)**: Both `Capture` and `QuickNote` save a uniquely timestamped `.m4a` / `.md` file to `Shortcuts/thought-inbox/` *before* calling SSH, and delete that local copy only when the server reply begins with `SAVED_OK_ENCRYPTED`. Even when an offline SSH error aborts the shortcut immediately, zero data is lost — `ThoughtInbox-Backfill` dynamically retries whitelisted files (`m4a`/`md`/`txt`) with their original creation timestamps when network returns.
 - **Public-key-only relay VPS (fail-closed at rest)**: Your cheap cloud VPS holds **only your GPG public key** and a locked-down `ssh-ingest.sh` forced command. Incoming uploads stream through an in-memory FIFO directly into GPG encryption (plaintext never touches disk, and missing/invalid public keys fail closed instead of falling back to plaintext). Because the VPS never holds your private key, a post-hoc server breach or disk leak cannot decrypt any stored or historical audio/notes. *(Honest threat-model note: because encryption happens on the VPS during ingest rather than on-device in Shortcuts, an active real-time root compromise on the VPS at the exact moment of upload could still intercept the live SSH stream before encryption.)*
-- **Ciphertext-only background pull + on-demand decryption**: Your workstation cron (`local/pull.sh`) strictly pulls only `*.gpg` ciphertext into `inbox/` with optional HTTP/SOCKS5 proxy fallback. On both macOS and Linux, `mkdir` atomically creates a lock directory to prevent overlapping pulls. If the recorded PID is no longer running, the next pull reclaims the lock. Decryption and processing happen on demand via `local/run_transcribe.sh --passphrase-file <path>`, which flushes `gpg-agent` on exit and never caches your passphrase.
-- **Lazy pluggable ASR + on-demand multi-speaker diarization**: If `inbox/` contains only `.md.gpg` / `.txt.gpg` notes, `local/process.py` skips loading any ASR/GPU models completely. For audio, choose Apple Silicon native **MLX** (`mlx-audio` with `Qwen3-ASR` / `MiMo-V2.5-ASR`, freeing unified RAM on exit), zero-heavy-dep **OpenAI-compatible API** (`SGLang-Omni` / `sglang_omni_mlx` / `/v1/audio/transcriptions`), `FunASR`, or `faster-whisper`. Short `<30s` solo notes skip loading `fsmn-vad` + `CAM++`; `≥30s` conversations lazily invoke `fsmn-vad` + `CAM++` + your encrypted local voiceprint store (`local/voiceprints.py`) to label `[Me]` and enrolled contacts.
+- **Ciphertext-only background pull + on-demand decryption**: Your workstation cron (`local/pull.sh`) strictly pulls only `*.gpg` ciphertext into `inbox/` with optional HTTP/SOCKS5 proxy fallback. On both macOS and Linux, `mkdir` atomically creates a lock directory to prevent overlapping pulls. If the recorded PID is no longer running, the next pull reclaims the lock. Decryption and processing happen on demand via `local/run_transcribe.sh --passphrase-file <path>`, which flushes `gpg-agent` on exit. Preventing private-key passphrase caching during a run requires the dedicated `gpg-agent` configuration below with both cache TTLs set to zero. GPG’s `--no-symkey-cache` only controls symmetric passphrase caching.
+- **Lazy pluggable ASR + on-demand multi-speaker diarization**: If `inbox/` contains only `.md.gpg` / `.txt.gpg` notes, `local/process.py` skips loading any ASR/GPU models completely. For audio, choose Apple Silicon native **MLX** (`mlx-audio` with `Qwen3-ASR` / `MiMo-V2.5-ASR`, freeing unified RAM on exit), zero-heavy-dep **OpenAI-compatible API** (`SGLang-Omni` / `sglang_omni_mlx` / `/v1/audio/transcriptions`), `FunASR`, or `faster-whisper`. With automatic diarization enabled, MLX and OpenAI-compatible API backends load `fsmn-vad` and `CAM++` lazily for clips of at least 30 seconds by default. FunASR loads `CAM++` upfront when initializing its default audio pipeline. Speaker matching uses your encrypted local voiceprint store (`local/voiceprints.py`) to label `[Me]` and enrolled contacts.
 - **Agent / LLM Wiki native**: Outputs chronological, turn-merged daily Markdown (`journal/YYYY/YYYY-MM-DD.md.gpg`) with clear source tags (`Me`, `Note`, `Text`) plus `weekly_digest.py` and `harvest.py` ready to feed into Claude Code, Obsidian, or any personal LLM knowledge base.
 
 ---
@@ -170,7 +170,7 @@ sudo -u vj chmod 700 /home/vj/.thought-inbox /home/vj/.ssh /home/vj/thought-inbo
 
 Upload `~/.thought-inbox/recipient.asc` to `/home/vj/.thought-inbox/recipient.asc` on the VPS, then configure `/home/vj/.ssh/authorized_keys` (`chmod 600`) using [`server/authorized_keys.example`](server/authorized_keys.example):
 - Phone key → `command="/home/vj/thought-inbox/server/ssh-ingest.sh",restrict ...`
-- Workstation pull key (`ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519_thought_pull -N ""`) → `command="/usr/bin/rrsync /home/vj/thought-inbox-data/inbox",restrict ...`
+- Workstation pull key (`ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519_thought_pull -N ""`) → `command="/usr/bin/rrsync /home/vj/thought-inbox-data/inbox",restrict ...`. This grants rsync access within the inbox directory, including writes and deletions. Strict read-only mode (`-ro`) would block `--remove-source-files`, which removes transferred files from the relay.
 
 ### 3. Install iPhone Shortcuts (One-Click Import or Build From Source)
 
