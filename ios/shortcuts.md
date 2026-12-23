@@ -51,7 +51,7 @@ Apple Shortcuts stores its SSH key locally inside the iPhone Secure Enclave/Keyc
 
 ### 4. Bind Hardware Triggers & Automations
 
-- **Back Tap (all modern iPhones)**: Settings → Accessibility → Touch → **Back Tap** → **Double Tap** → select **ThoughtInbox-Capture**.
+- **Back Tap (all modern iPhones)**: Settings → Accessibility → Touch → **Back Tap** → **Double Tap** → select **ThoughtInbox-Capture** *(Tip: double-tapping near the rear camera module triggers much more reliably than tapping the middle or lower back.)*
 - **Action Button (iPhone 15 Pro / 16+)**: Settings → **Action Button** → Shortcut → select **ThoughtInbox-Capture**.
 - **Lock Screen / Control Center**: Add **ThoughtInbox-QuickNote** for silent environments where speaking isn't convenient.
 - **Backfill Automation**: Open **Shortcuts → Automation → +** → choose **Charger: Is Connected** (or a daily schedule) → **Run Immediately** → run **ThoughtInbox-Backfill**.

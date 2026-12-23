@@ -36,3 +36,5 @@ The agent checks dependencies and hardware, selects an ASR backend, configures l
 3. **Mode A only** — On iPhone, open Capture → **… → Run Script Over SSH → SSH Key → Share Public Key**. Give the agent only that public key. Review the [Shortcuts permissions](ios/shortcuts.md) and verify the server host key before connecting.
 
 For a device check, run QuickNote with a harmless test line. Mode A returns `SAVED_OK_ENCRYPTED`. In Mode B a save confirms only the iCloud write. Check for a new `.md.gpg` after the next Mac pull.
+
+**Optional 1-tap hardware trigger:** Bind **Settings → Accessibility → Touch → Back Tap → Double Tap** (or the **Action Button**) to **ThoughtInbox-Capture** — double-tapping near the rear camera module triggers much more reliably than the lower back. See [ios/shortcuts.md](ios/shortcuts.md#4-bind-hardware-triggers--automations) for Lock Screen widgets and charger-triggered Backfill automation.
